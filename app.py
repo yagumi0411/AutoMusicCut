@@ -137,8 +137,8 @@ def _session_dir(video):
 def _session_paths(video):
     """返回当前视频的会话目录结构，确保目录存在。
 
-    work/<视频名>/temp/   ← candidates.txt、songs.txt、16k 音轨等中间文件
-    work/<视频名>/result/ ← 剪切输出的视频
+    work/<视频名>_<路径哈希>/temp/   ← 清单与识别缓存等中间文件
+    work/<视频名>_<路径哈希>/result/ ← 剪切输出的视频
     """
     base = _session_dir(video)
     temp, result = base / "temp", base / "result"

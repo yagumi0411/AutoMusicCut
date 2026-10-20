@@ -10,9 +10,9 @@
 ## 工作流程
 
 ```
-① 分析    自动检测候选唱歌区间 → work/<视频名>/temp/candidates.txt
+① 分析    自动检测候选唱歌区间 → work/<视频名>_<路径哈希>/temp/candidates.txt
 ② 人工    对照原视频试听，整理最终清单 → temp/songs.txt 与 result/songs.txt
-③ 剪切    按清单批量无损剪切 → work/<视频名>/result/歌曲名.mp4
+③ 剪切    按清单批量无损剪切 → work/<视频名>_<路径哈希>/result/歌曲名.mp4
 ```
 
 - **候选清单只用于辅助定位**，最终以 `songs.txt` 为准；检测漏掉的唱歌段
@@ -25,7 +25,7 @@
 - Windows / Linux / macOS，Python 3.10+
 - [ffmpeg](https://ffmpeg.org/)（`ffmpeg` 与 `ffprobe` 需在 PATH 中）
 - 首次运行自动下载 AED 模型（约 9MB）；歌名识别另需下载 SenseVoiceSmall
-  转写模型（约 230MB）并联网
+  转写模型（约 230MB）与 HTDemucs 人声分离模型（约 80MiB），并需要联网
 
 ## 安装
 
@@ -44,7 +44,7 @@ pip install -r requirements.txt
 ```
 
 依赖：`fireredvad`、`funasr`、`fastapi` + `uvicorn`、`httpx`、`numpy`、
-`soundfile`、`huggingface_hub`。
+`soundfile`、`scipy`、`demucs`、`huggingface_hub`。
 
 ## 用法
 
@@ -67,10 +67,10 @@ pip install -r requirements.txt
 4. **整理清单**：点「＋清单」加入 songs.txt（歌名默认 `歌曲N`，可直接编辑），
    也可手动增删行、改时间；删除与追加会立即落盘；
 5. **识别歌名**（可选）：点候选行「识别」或「全部识别」，自动转写歌词并在
-   lrclib 歌词库检索，弹窗给出候选（歌手 + 相似度），点选即填入清单；也可点
-   「转文字」仅转写并一键复制文本，自行搜索歌名；
-6. **剪切**：按清单批量无损剪切到 `work/<视频名>/result/`，完成后可一键打开
-   输出目录。
+   lrclib 与可选 Genius 中检索，按歌词相似度、来源和多查询命中统一排序后给出
+   候选；也可点「转文字」仅转写并一键复制文本，自行搜索歌名；
+6. **剪切**：按清单批量无损剪切到 `work/<视频名>_<路径哈希>/result/`，完成后
+   可一键打开输出目录。
 
 每个视频一个独立会话目录，切换视频互不覆盖：
 
@@ -158,9 +158,7 @@ python cut.py data/录播.mp4 songs.txt
 84.6%，候选区间精度 83.1%；在 2 小时杂谈录播上，用户标注的误报中最长的一处
 被完全剔除。不同主播/混音风格下可微调 `--win-frac-min` 与 `--win-thresh`。
 
-旧版 demucs+pyin 特征管线在中文声调语言下区分度不足（标定分析见
-[docs/model-plan.md](docs/model-plan.md)），已被 FireRedVAD 取代；如需进一步
-提升检测质量，可参考该文档中的模型训练路线。
+旧版 demucs+pyin 特征管线在中文声调语言下区分度不足，已被 FireRedVAD 取代。
 
 ## 歌名识别与转文字
 
@@ -173,9 +171,19 @@ python cut.py data/录播.mp4 songs.txt
 「转文字」覆盖完整选定区间，在人声低能量停顿处切成最多 30 秒的小段，依次转写；
 不丢弃轻声片段，关闭数字/日期文本转换，避免改变歌词字形。
 接口支持 `lang` 指定 `zh`、`en`、`ja`、`ko`、`yue`，默认 `auto`。
-较长歌名识别候选仍从前、中、后抽取多个窗口，分别提取人声、转写并合并检索结果；
-中日韩文本使用短字符片段检索，其他语言按词检索。候选按转写片段与完整歌词的
-匹配度排序，供人工点选确认。
+较长歌名识别候选先对完整区间执行一次人声分离，再从前、中、后抽取窗口转写，
+避免重复运行 Demucs。转写优先按 SenseVoice 标点切句，并生成带重叠的短查询；
+中日韩文本按字符检索，其他语言按词检索。
+
+歌词检索默认使用 lrclib，并可选启用 Genius。设置环境变量
+`GENIUS_ACCESS_TOKEN` 后，Genius 与 lrclib 会并发查询；token 缺失时自动跳过
+Genius，不影响 lrclib。候选按归一化的歌名与艺人去重，以转写和歌词局部窗口的
+字符级 F1、来源权重及多查询命中次数统一排序。先返回高置信度结果，无结果时再
+放宽阈值。PowerShell 可在启动前设置 `$env:GENIUS_ACCESS_TOKEN = "..."`。
+
+人声分离结果和 ASR 文本会缓存到视频会话的 `temp/recognition_cache/`，按视频
+元数据、时间段和语言区分。`recognize-all` 重跑相同区间时可直接复用，缓存损坏
+会自动重算，并设置条目数和容量上限。
 
 lrclib 的中文曲库覆盖有限，冷门歌、纯音乐、BGM 太吵或主播改词时可能没有自动
 候选。此时可使用「转文字」复制转写内容后手动搜索，或直接在最终清单填写歌名。
@@ -189,18 +197,25 @@ AutoMusicCut/
 ├── cut.py              命令行：按清单批量无损剪切
 ├── amc/
 │   ├── detect.py       FireRedVAD AED 检测 + 滑窗聚合
-│   ├── recognize.py    SenseVoiceSmall 转写 + lrclib 歌词检索
+│   ├── recognize.py    SenseVoiceSmall 转写 + lrclib/Genius 多源检索
+│   ├── vocals.py       HTDemucs 人声分离
 │   ├── cut.py          清单解析与 ffmpeg 无损剪切
 │   └── timefmt.py      时间解析/格式化
 ├── static/index.html   Web 前端（单文件，无构建步骤）
-├── tests/              端到端与标定脚本
-├── docs/model-plan.md  旧方案标定分析与模型训练路线讨论
+├── tests/
+│   ├── test_recognize.py     识别、评分、缓存与转写测试
+│   ├── test_regressions.py   API、检测与剪切回归测试
+│   └── test_frontend.js      前端状态与异步回归测试
+├── docs/recognition-plan.md  歌名识别优化实现记录
 └── start.bat           Windows 一键启动
 ```
 
-测试：`tests/synth_test.py` 用合成素材校验时间格式、清单解析与剪切（无需素材）；
-`tests/test_web.py` 跑 Web API 全流程（需先启动 app.py 且存在 `data/唱歌1.mp4`）；
-`tests/eval_firered*.py` 为标定脚本，需要 `data/` 下的素材与人工真值清单。
+测试：
+
+```powershell
+.venv\Scripts\python.exe -m unittest discover -s tests -v
+node tests\test_frontend.js
+```
 
 ## 免责声明
 
