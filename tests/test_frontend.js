@@ -15,7 +15,7 @@ const deferred = () => {
 };
 const flush = () => new Promise(setImmediate);
 
-function harness() {
+function harness(storage = {getItem: () => '', setItem() {}}) {
   const elements = new Map(), requests = [], songs = new Map();
   const hooks = [];
   class Element {
@@ -65,7 +65,7 @@ function harness() {
       body: {style: {}},
     },
     window: {addEventListener() {}},
-    localStorage: {getItem: () => '', setItem() {}},
+    localStorage: storage,
     setTimeout() {}, alert() {}, confirm: () => true,
     fetch: async (url, options = {}) => {
       const body = options.body ? JSON.parse(options.body) : undefined;
@@ -94,6 +94,122 @@ function harness() {
 
 const tests = [];
 const test = (name, run) => tests.push({name, run});
+
+test('waveform opens once per accepted video and added rows retain independent times', async () => {
+  const h = harness(), opened = [], added = [];
+  h.state('window').waveEditor = {
+    open: video => opened.push(video), added: row => added.push(row),
+    bindSong() {}, resetCandidateRows() {},
+  };
+  await h.context.setVideo('A');
+  await h.context.setVideo('A');
+  const candidate = {start_str: '00:00:11.3', end_str: '00:00:13.5'};
+  await h.context.addCandidate(candidate);
+  candidate.start_str = '00:00:12.0';
+  assert.equal(added[0].querySelector('.in-start').value, '00:00:11.3');
+  h.edit('Unsaved');
+  h.hooks.push({matches: url => url === '/api/songs', handle: () => response({detail:'invalid'}, false)});
+  await assert.rejects(h.context.setVideo('B'));
+  assert.deepEqual(opened, ['A']);
+  await h.context.setVideo('B');
+  assert.deepEqual(opened, ['A', 'B']);
+});
+
+test('transcript opens only for accepted assets and clip tabs keep separate content', async () => {
+  const h = harness(), events = [];
+  h.state('window').fullTranscript = {
+    open: video => events.push(video), show: full => events.push(full),
+  };
+  await h.context.setVideo('A');
+  await h.context.setVideo('A');
+  h.context.setTranscriptTab('clip', 'clip', 'lyrics');
+  assert.equal(h.state('transcriptTabs.get("clip").text'), 'lyrics');
+  await h.context.setVideo('B');
+  assert.deepEqual(events, ['A', false, 'B']);
+  assert.equal(h.state('transcriptTabs.size'), 0);
+});
+
+test('legacy and decimal times use the same integer ticks', () => {
+  const h = harness();
+  for (const text of ['005841', '58:41', '00:58:41']) {
+    assert.equal(h.context.parseTicks(text), 35210);
+    assert.equal(h.context.parseTicks(text + '.3'), 35213);
+  }
+  for (const text of ['-00:00:01', '01:60', '60:00', '00:01.12', '00:01.', 'NaN', 'Infinity']) {
+    assert.equal(h.context.parseTicks(text), null);
+  }
+  assert.equal(h.state('fmtH(59.95)'), '00:01:00.0');
+  assert.equal(h.state('fmtH(3599.95, true)'), '01:00:00.0');
+  assert.equal(h.state('fmtH(0.05)'), '00:00:00.1');
+});
+
+test('fine seeks pause, carry and clamp without accumulating drift', () => {
+  const h = harness(), p = h.get('player');
+  p.duration = 14400.04;
+  p.currentTime = 3599.9;
+  p.pause = () => { p.paused = true; };
+  for (let i = 0; i < 1000; i++) h.context.nudge(0.1);
+  assert.equal(p.currentTime, 3699.9);
+  assert.equal(p.paused, true);
+  for (let i = 0; i < 1000; i++) h.context.nudge(-0.1);
+  assert.equal(p.currentTime, 3599.9);
+  p.currentTime = 0;
+  h.context.nudge(-0.1);
+  assert.equal(p.currentTime, 0);
+  p.currentTime = 14400;
+  h.context.nudge(0.1);
+  assert.equal(p.currentTime, p.duration);
+  p.paused = false;
+  h.context.nudge(-5);
+  assert.equal(p.paused, false);
+});
+
+test('fractional boundaries survive saving and an invalid edit cannot overwrite them', async () => {
+  const h = harness();
+  await h.context.setVideo('A');
+  await h.context.appendSongRow('Test', '005959.9', '01:00:00');
+  const saved = h.songs.get('A')[0];
+  assert.equal(saved.start_str, '00:59:59.9');
+  assert.equal(saved.end_str, '01:00:00.0');
+  const tr = h.get('tbl-songs').querySelector('tbody').children[0];
+  assert.equal(tr.querySelector('.length').textContent, '时长 00:00:00.1');
+  for (const value of ['00:59:59.9', '00:59:59.8', '01:00:00.01']) {
+    tr.querySelector('.in-end').value = value;
+    h.context.markSongsDirty();
+    assert.equal(await h.context.saveSongs(), false);
+    assert.equal(h.songs.get('A')[0], saved);
+    assert.equal(h.state('songsDirty'), true);
+  }
+});
+
+test('blocked browser storage does not prevent opening or editing a video', async () => {
+  const denied = () => { throw Error('storage denied'); };
+  const h = harness({getItem: denied, setItem: denied});
+  await h.context.setVideo('A');
+  await h.context.appendSongRow('Manual', '00:00:01', '00:00:05');
+  assert.deepEqual(h.names(), ['Manual']);
+  assert.equal(h.songs.get('A')[0].name, 'Manual');
+});
+
+test('reopening the same player keeps the loaded source and speed', async () => {
+  const h = harness();
+  const player = h.get('player');
+  let loads = 0;
+  Object.defineProperty(player, 'src', {set() { loads++; }});
+  h.get('chk-player').checked = true;
+  await h.context.setVideo('A');
+  h.context.setRate(1.5);
+  h.context.initPlayer();
+  assert.equal(loads, 1);
+  assert.equal(player.playbackRate, 1.5);
+  h.get('chk-player').checked = false;
+  await h.context.setVideo('B');
+  assert.equal(loads, 1);
+  h.get('chk-player').checked = true;
+  h.context.initPlayer();
+  assert.equal(loads, 2);
+  assert.equal(player.dataset.src, '/api/stream?path=B');
+});
 
 test('switch loads the requested session and saves old edits to the old video', async () => {
   const h = harness();
@@ -221,17 +337,57 @@ test('analysis completion keeps unsaved manual edits', async () => {
   assert.equal(h.requests.filter(r => r.url.startsWith('/api/songs?')).length, count);
 });
 
+test('adding a candidate carries its suggested title without replacing manual edits', async () => {
+  const h = harness();
+  await h.context.setVideo('A');
+  const clip = {index:1, start:1, end:5, start_str:'00:00:01.0', end_str:'00:00:05.0'};
+  clip.matchKey = h.context.matchKey(clip);
+  h.context.publishMatch(clip.matchKey, {candidates:[{title:'First'}]});
+  await h.context.addCandidate(clip);
+  assert.deepEqual(h.names(), ['First']);
+  h.edit('Manual');
+  h.context.publishMatch(clip.matchKey, {candidates:[{title:'Second'}]});
+  assert.deepEqual(h.names(), ['Manual']);
+  await h.context.setVideo('B');
+  assert.equal(h.context.suggestedTitle(clip), '');
+});
+
+test('spoken hints need manual confirmation before filling the title', () => {
+  const h = harness();
+  const hint = {title:'Example', sources:['announcement']};
+  h.context.publishMatch('clip', {candidates:[hint]});
+  assert.equal(h.context.suggestedTitle({matchKey:'clip'}), '');
+  assert.equal(h.context.matchLabel(hint), '报幕提示 · 未核验');
+});
+
 test('old recognition results cannot populate the new video', async () => {
   const h = harness(), pending = deferred();
   await h.context.setVideo('A');
   vm.runInContext('var rendered = 0; renderRecognizeResult = () => { rendered++; };', h.context);
   h.hooks.push({matches: url => url.startsWith('/api/task/'), handle: () => pending.promise});
+  h.get('use-netease').checked = true;
   const recognizing = h.context.recognizeSegment(1, 5, '00:00:01', '00:00:05');
   await flush();
+  assert.equal(h.requests.find(r => r.url === '/api/recognize').body.use_netease, true);
   await h.context.setVideo('B');
   pending.resolve(response({status: 'done', messages: [], result: {candidates: []}}));
   await recognizing;
   assert.equal(h.state('rendered'), 0);
+});
+
+test('partial export saves the full list before sending the selected indices', async () => {
+  const h = harness();
+  h.songs.set('A', [row('First'), row('Second')]);
+  await h.context.setVideo('A');
+  h.edit('Still saved');
+  const songs = h.context.collectSongs();
+  await h.context.runExport({selected_indices:[1], export:{mode:'mp3'}, songs});
+  assert.equal(h.songs.get('A').length, 2);
+  assert.equal(h.songs.get('A')[0].name, 'Still saved');
+  const request = h.requests.find(r => r.url === '/api/cut');
+  assert.deepEqual(request.body.selected_indices, [1]);
+  assert.equal(request.body.export.mode, 'mp3');
+  assert.deepEqual(request.body.songs, h.songs.get('A'));
 });
 
 test('old cut completion does not change the new output directory', async () => {

@@ -17,11 +17,13 @@ import math
 import shutil
 import subprocess
 import threading
+import tempfile
+import wave
 from pathlib import Path
 
 import numpy as np
 
-from .timefmt import format_time
+from .timefmt import format_time, segment_duration
 
 # ---- 检测参数（用真实数据标定，可用 CLI 覆盖）----
 WIN_SEC = 20.0            # 滑窗长度（秒）
@@ -79,14 +81,46 @@ def ensure_model(model_dir=DEFAULT_MODEL_DIR):
 
 
 def audio_cache_path(work_dir, video):
-    """16k 音轨缓存路径：按视频名+文件大小哈希命名。
-
-    换视频不互相覆盖，同一视频可跨分析/识别复用。
-    """
-    video = Path(video)
-    key = f"{video.name}|{video.stat().st_size}"
-    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:8]
+    """音轨版本与源文件身份绑定，避免复用同名同大小的旧内容。"""
+    video = Path(video).resolve()
+    stat = video.stat()
+    key = f"{video}|{stat.st_size}|{stat.st_mtime_ns}|pcm16-mono-16000-v1"
+    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:20]
     return Path(work_dir) / f"audio_{digest}.wav"
+
+
+_AUDIO_LOCK = threading.Lock()
+
+
+def _valid_audio(path):
+    try:
+        with wave.open(str(path), "rb") as wav:
+            if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (1, 2, 16000):
+                return False
+            if not wav.getnframes():
+                return False
+            wav.setpos(wav.getnframes() - 1)
+            return len(wav.readframes(1)) == 2
+    except (OSError, EOFError, wave.Error):
+        return False
+
+
+def prepare_audio(work_dir, video, progress_cb=None):
+    """检测与波形共用。单进程内串行抽取，完成前不暴露目标文件。"""
+    path = audio_cache_path(work_dir, video)
+    if _valid_audio(path):
+        return path
+    with _AUDIO_LOCK:
+        if _valid_audio(path):
+            return path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+            draft = Path(tmp) / "audio.wav"
+            ffmpeg_extract_audio(video, draft, progress_cb=progress_cb)
+            if not _valid_audio(draft) or path != audio_cache_path(work_dir, video):
+                raise ValueError("音轨不完整或视频已更改，请重试")
+            draft.replace(path)
+    return path
 
 
 def ffmpeg_extract_audio(video, out_wav, sr=16000, progress_cb=None):
@@ -234,10 +268,96 @@ def confidence_of(score):
     return "低"
 
 
+def _audio_levels(wav):
+    """每 0.1 秒取相对电平，仅保留统计值，每批读取一分钟。"""
+    levels = []
+    with wave.open(str(wav), "rb") as source:
+        step = source.getframerate() // 10
+        while block := source.readframes(step * 600):
+            pcm = np.frombuffer(block, dtype="<i2")
+            samples = pcm[:len(pcm) // step * step].reshape(-1, step).astype(np.float32)
+            levels.append(10 * np.log10(np.mean(samples ** 2, axis=1) + 1))
+    return np.concatenate(levels) if levels else np.array([])
+
+
+def review_candidates(candidates, probs, min_duration=15, wav=None, merge_gap=MERGE_GAP):
+    """复核原检测。用同场录音估计伴奏强度，保留疑似误报供人工回听。"""
+    if not candidates:
+        return []
+    seconds = len(probs) // 100
+    per_second = probs[:seconds * 100].reshape(seconds, 100, 3).mean(axis=1)
+    intervals = [(r["start"], r["end"]) for r in candidates]
+
+    def dominance(start, end):
+        frames = probs[round(start * 100):round(end * 100)]
+        return float((frames[:, 1] >= frames[:, 2]).mean())
+
+    # 有些录播中伴奏分数长期压过歌声。只在有足够同场样本时补充持续唱歌、
+    # 讲话稀少的窗口，避免对所有录播一律降低 AED 的唱声占优门槛。
+    typical = [dominance(a, b) for a, b in intervals if b - a >= 150]
+    soft = len(typical) >= 3 and np.median(typical) < .4
+    if soft:
+        for start in range(0, seconds - 19, 10):
+            speech, singing, music = per_second[start:start + 20].mean(axis=0)
+            if speech < .15 and singing >= .6 and music >= .9:
+                intervals.append((start, start + 20))
+    merged = []
+    for a, b in sorted(intervals):
+        if merged and a <= merged[-1][1] + merge_gap:
+            merged[-1][1] = max(b, merged[-1][1])
+        else:
+            merged.append([a, b])
+
+    output = []
+    margin = max(120, math.ceil(min_duration))
+
+    def emit(start, end, depth=0):
+        frames = probs[round(start * 100):round(end * 100)]
+        if not len(frames) or end - start < min_duration:
+            return
+        duration = end - start
+        section = per_second[int(start):int(end)]
+        if depth < 3 and len(section) >= max(330, 2 * margin + 1):
+            speech, singing, music = section.T
+            if (speech > .5).mean() < .3:
+                activity = singing + .35 * (music - speech)
+                smooth = np.convolve(activity, np.ones(20) / 20, mode="same")
+                pos = margin + int(np.argmin(smooth[margin:-margin]))
+                # 较短的长段需要更明显的停顿，避免拆开同一首歌的间奏。
+                if smooth[pos] < (.35 if duration < 360 else .45):
+                    cut = int(start) + pos
+                    emit(start, cut, depth + 1)
+                    emit(cut, end, depth + 1)
+                    return
+        talking = float((frames[:, 0] > .5).mean())
+        weak = dominance(start, end) < .25
+        note = ""
+        if talking > .2 or (weak and (not soft or talking > .11 or duration < 150)):
+            note = "疑似背景音乐或聊天"
+        elif duration < 120:
+            note = "短片段"
+        output.append(dict(start=start, end=end, score=float(frames[:, 1].mean()),
+                           review=note, split=depth > 0))
+
+    for a, b in merged:
+        emit(a, b)
+
+    main = [row for row in output if not row["review"]]
+    if wav and len(main) >= 5:
+        levels = _audio_levels(wav)
+        bands = [np.percentile(levels[round(r["start"]*10):round(r["end"]*10)], [50, 90])
+                 for r in main]
+        median, loud = np.median(bands, axis=0)
+        for row, (mid, peak) in zip(main, bands):
+            if peak < loud - 6 or (mid < median - 8 and peak < loud - 3):
+                row["review"] = "相对音量低，可能是背景音乐"
+    return output
+
+
 def detect(video, work_dir="work", candidates_path="candidates.txt",
            model_dir=DEFAULT_MODEL_DIR, device="cpu", min_duration=15.0,
            win_sec=WIN_SEC, win_thresh=WIN_THRESH, merge_gap=MERGE_GAP,
-           win_frac_min=WIN_FRAC_MIN, progress_cb=None):
+           win_frac_min=WIN_FRAC_MIN, progress_cb=None, review=False):
     """检测主流程：产出候选清单文件，返回候选列表。
 
     progress_cb: 可选的进度回调，参数为日志字符串（供 Web 轮询展示）。
@@ -254,9 +374,7 @@ def detect(video, work_dir="work", candidates_path="candidates.txt",
     work_dir.mkdir(parents=True, exist_ok=True)
     video = Path(video)
 
-    audio_wav = audio_cache_path(work_dir, video)
-    if not audio_wav.exists():
-        ffmpeg_extract_audio(video, audio_wav, progress_cb=progress_cb)
+    audio_wav = prepare_audio(work_dir, video, progress_cb)
 
     use_gpu = (device == "cuda")
     if use_gpu:
@@ -270,6 +388,9 @@ def detect(video, work_dir="work", candidates_path="candidates.txt",
         probs[:, 1], speech_p=probs[:, 0], music_p=probs[:, 2],
         win_sec=win_sec, thresh=win_thresh, win_frac_min=win_frac_min,
         merge_gap=merge_gap, min_duration=min_duration)
+    if review:
+        candidates = review_candidates(candidates, probs, min_duration, audio_wav, merge_gap)
+        log(f"拆分后片段 {sum(c['split'] for c in candidates)} 段，待核对 {sum(bool(c['review']) for c in candidates)} 段")
     for c in candidates:
         c["confidence"] = confidence_of(c["score"])
 
@@ -279,12 +400,17 @@ def detect(video, work_dir="work", candidates_path="candidates.txt",
         "# 格式: 序号 | 开始 | 结束 | 时长 | 置信度 | 概率",
     ]
     for i, c in enumerate(candidates, 1):
-        d = c["end"] - c["start"]
+        d = segment_duration(c["start"], c["end"])
+        extra = (" | " + c["review"] + " | " + ("拆分建议" if c["split"] else "")) if review else ""
         lines.append(
             f"{i:3d} | {format_time(c['start'])} | {format_time(c['end'])} "
-            f"| {format_time(d)[3:]} | {c['confidence']} | {c['score']:.2f}"
+            f"| {format_time(d, short=True)} | {c['confidence']} | {c['score']:.2f}{extra}"
         )
-    Path(candidates_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    target = Path(candidates_path)
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        draft = Path(tmp) / "candidates.txt"
+        draft.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        draft.replace(target)
 
     total = sum(c["end"] - c["start"] for c in candidates)
     log(f"      候选段 {len(candidates)} 个，合计 {format_time(total)}")

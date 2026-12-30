@@ -2,14 +2,11 @@
 
 定位：**人工确认的辅助**，不自动填写歌名。
 - 本地 ASR 把唱歌段转写成歌词文本（翻唱也能识别，绕开音频指纹"只能匹配原唱"的限制）；
-- 从歌词里挑若干短片段并发查询 lrclib.net 与可选的 Genius；
-- 用歌词局部字符 F1、来源权重和多查询命中次数融合候选，返回 Top-N 与置信度。
+- 从前中后采样和连续短块中提取曲名线索，查询 LRCLIB 与可选的 Genius；
+- 用多段歌词交叉核对候选，低证据时返回空列表。
 
-搜索策略（实证校准）：
-长句的歌词检索召回差，且 ASR 转写有同音/词形偏差。因此从转写中抽取多个
-短窗口分别查询；中日韩文本没有天然空格，按字符窗口切分，避免把整段歌词当成
-一个查询词。SenseVoice 标点优先用于切句，窗口之间保留重叠。候选评分在完整
-歌词中寻找与转写长度相近的局部窗口，避免拿片段与整首歌词做全局比较。
+LRCLIB 搜索字段为歌名、艺人和专辑。先按曲名检索，证据不足时用采样窗口的
+高频词复查综合字段。返回歌词仅用于核验，不根据文件名、路灯或清单推断歌名。
 
 人声分离按完整候选段执行一次；work_dir 可用时缓存分离人声与 ASR 文本，供
 重复识别和 recognize-all 复用。
@@ -23,6 +20,7 @@ import asyncio
 import concurrent.futures
 import difflib
 import hashlib
+import html
 import json
 import os
 import re
@@ -30,7 +28,9 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import unicodedata
+from collections import Counter, defaultdict
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -45,6 +45,7 @@ HIGH_MIN_SCORE = 0.55     # 高置信度优先；无结果时再使用低阈值
 RELAXED_MIN_SCORE = 0.20
 MIN_EVIDENCE_CHARS = 24   # 短转写需要更多上下文，避免常见短语虚高
 MAX_CANDIDATES = 10
+MIN_LYRIC_COVERAGE = 0.10  # 不同三字符片段中，至少一成也出现在返回歌词里
 QUERY_HIT_BONUS = 0.04
 SOURCE_WEIGHTS = {"lrclib": 1.0, "genius": 0.9}
 N_QUERIES = 5             # 短查询个数（每段歌词拆出多少个搜索词）
@@ -220,15 +221,15 @@ def _normalize_hit(source, item, query_index):
     }
 
 
-async def _search_lrclib_async(client, query, query_index, top_k):
+async def _search_lrclib_async(client, query, query_index, top_k, field="q"):
     try:
-        response = await client.get(LRCLIB_API, params={"q": query})
+        response = await client.get(LRCLIB_API, params={field: query})
         response.raise_for_status()
         data = response.json()
-    except Exception:  # noqa: BLE001 单个检索源失败不应打断识别
-        return []
+    except (httpx.HTTPError, ValueError) as exc:
+        raise RuntimeError("LRCLIB 请求失败") from exc
     if not isinstance(data, list):
-        return []
+        raise ValueError("LRCLIB 响应格式错误")
     out = []
     for item in data or []:
         if item.get("plainLyrics"):
@@ -247,10 +248,10 @@ async def _search_genius_async(client, query, query_index, top_k, token):
         )
         response.raise_for_status()
         data = response.json()
-    except Exception:  # noqa: BLE001 单个检索源失败不应打断识别
-        return []
+    except (httpx.HTTPError, ValueError) as exc:
+        raise RuntimeError("Genius 请求失败") from exc
     if not isinstance(data, dict):
-        return []
+        raise ValueError("Genius 响应格式错误")
     hits = (data.get("response") or {}).get("hits") or []
     out = []
     for hit in hits:
@@ -286,19 +287,33 @@ async def _fetch_genius_lyrics_async(client, url):
         return ""
 
 
-async def _search_many_async(client, queries, top_k, token):
+async def _search_many_async(client, queries, top_k, token, title_terms=None):
     tasks = []
     task_meta = []
-    for query_index, query in enumerate(queries):
-        tasks.append(_search_lrclib_async(client, query, query_index, top_k))
+    slots = asyncio.Semaphore(2)
+
+    async def lookup(term, index):
+        async with slots:
+            try:
+                if title_terms is None:
+                    return await _search_lrclib_async(client, term, index, top_k)
+                return await _search_lrclib_async(client, term, index, 20, field="track_name")
+            finally:
+                await asyncio.sleep(.4)
+
+    for query_index, query in enumerate(queries if title_terms is None else title_terms):
+        tasks.append(lookup(query, query_index))
         task_meta.append(("lrclib", query_index))
-        if token:
+    if token:
+        for query_index, query in enumerate(queries):
             tasks.append(
                 _search_genius_async(client, query, query_index, top_k, token)
             )
             task_meta.append(("genius", query_index))
 
     responses = await asyncio.gather(*tasks, return_exceptions=True)
+    if responses and all(isinstance(item, Exception) for item in responses):
+        raise RuntimeError("歌词检索服务不可用，请检查网络后重试")
     lrclib_results = []
     genius_results = []
     for (source, _), result in zip(task_meta, responses):
@@ -337,19 +352,19 @@ async def _search_many_async(client, queries, top_k, token):
     return lrclib_results + genius_results
 
 
-def search_lyrics_many(queries, top_k=SEARCH_TOP_K):
+def search_lyrics_many(queries, top_k=SEARCH_TOP_K, title_terms=None, lrclib_only=False):
     """并发检索 lrclib 与可选的 Genius，返回带查询索引的统一候选。"""
     queries = list(queries)
-    if not queries:
+    if not queries and not title_terms:
         return []
     headers = {"User-Agent": USER_AGENT}
-    token = _genius_token()
+    token = None if lrclib_only else _genius_token()
 
     async def run():
         async with httpx.AsyncClient(
                 headers=headers, timeout=HTTP_TIMEOUT_SEC,
                 follow_redirects=True) as client:
-            return await _search_many_async(client, queries, top_k, token)
+            return await _search_many_async(client, queries, top_k, token, title_terms)
 
     try:
         asyncio.get_running_loop()
@@ -634,7 +649,7 @@ def _with_vocals(video, start, end, work_dir, progress_cb, callback):
 
 
 def _transcribe_vocals(video, vocals_path, segment_start, windows, lang="auto",
-                       work_dir=None, progress_cb=None):
+                       work_dir=None, progress_cb=None, short_chunks=False, segments=None):
     """从整段人声读取指定窗口并转写，结果按绝对时间段缓存。"""
     import soundfile as sf
 
@@ -667,9 +682,12 @@ def _transcribe_vocals(video, vocals_path, segment_start, windows, lang="auto",
                         min(lookahead_frames, end_frame - start_frame - cursor),
                         dtype="float32",
                     )
-                    _, count = next(
-                        transcription_chunks(audio, samplerate)
-                    )
+                    if short_chunks:
+                        count = min(len(audio), 10 * samplerate)
+                        if count < len(audio) < 15 * samplerate:
+                            count = len(audio) // 2
+                    else:
+                        _, count = next(transcription_chunks(audio, samplerate))
                     chunk_start = window_start + cursor / samplerate
                     chunk_end = window_start + (cursor + count) / samplerate
                     text = _load_cached_transcript(
@@ -689,6 +707,8 @@ def _transcribe_vocals(video, vocals_path, segment_start, windows, lang="auto",
                         _save_cached_transcript(
                             video, chunk_start, chunk_end, lang, work_dir, text
                         )
+                    if segments is not None:
+                        segments.append(dict(start=chunk_start, end=chunk_end, text=text))
                     if text:
                         texts.append(text)
                     cursor += count
@@ -701,6 +721,262 @@ def _candidate_key(title, artist):
         return _KEEP_CHARS_RE.sub("", value)
 
     return compact(title), compact(artist)
+
+
+_LATIN_STOP = set("""
+have that this with from your they when what will know been just want like into
+where because then every would could them there only about really sing give make
+come more never yeah baby very some here going wanna gonna
+""".split())
+_CJK_EDGE = frozenset("的了是也就很把在有都和着个又却还让那吗呢吧啊对我你他她怎么为不没去就这")
+_SKIP_QUERY = re.compile(
+    r"@|https?|www\.|\d{4,}|微信|电话|账号|住址|直播|弹幕|关注|谢谢|礼物|房间号|主播|榜一|粉丝|欢迎|二维码|支付宝|快递|联系方式",
+    re.I,
+)
+
+
+def title_queries(texts, limit=24):
+    """LRCLIB 查的是曲目元数据。优先选跨窗口重复、前后搭配多样的短语。"""
+    counts = Counter()
+    boundaries = Counter()
+    windows, left, right = defaultdict(set), defaultdict(set), defaultdict(set)
+    latin = Counter()
+    phrases = Counter()
+    for i, text in enumerate(texts):
+        text = unicodedata.normalize("NFKC", text).casefold()
+        for line in re.findall(r"[a-z]+(?:[ ']+[a-z]+){2,}", text):
+            words = line.split()
+            for n in (3, 4, 5, 6):
+                for j in range(len(words) - n + 1):
+                    group = words[j:j + n]
+                    if len(set(group)) >= 3:
+                        phrases[" ".join(group)] += 1
+        for word in re.findall(r"[a-z]{4,}", text):
+            if word not in _LATIN_STOP:
+                latin[word] += 1
+                windows[word].add(i)
+        for line in re.findall(r"[一-鿿぀-ヿ가-힣]+", text):
+            for n in range(2, 7):
+                for j in range(len(line) - n + 1):
+                    phrase = line[j:j + n]
+                    if len(set(phrase)) < 2:
+                        continue
+                    counts[phrase] += 1
+                    windows[phrase].add(i)
+                    left[phrase].add(line[j - 1] if j else "")
+                    right[phrase].add(line[j + n:j + n + 1])
+                    if not j or j + n == len(line):
+                        boundaries[phrase] += 1
+
+    def weight(phrase):
+        return (1.1 * len(windows[phrase]) + .25 * min(4, counts[phrase])
+                + .45 * min(4, len(phrase))
+                + .55 * (len(left[phrase]) + len(right[phrase]) + min(3, boundaries[phrase]))
+                - 1.6 * (phrase[0] in _CJK_EDGE) - 2.1 * (phrase[-1] in _CJK_EDGE)
+                - 3 * all(c in _CJK_EDGE for c in phrase))
+
+    probes = []
+    words = sorted((w for w in latin if latin[w] > 1),
+                   key=lambda w: (len(windows[w]), min(5, latin[w]), len(w)), reverse=True)
+    for word in words[:5]:
+        probes.append(word)
+        if len(word) >= 5 and not word.endswith("s"):
+            probes.append(word + "s")
+    probes = probes[:8]
+    for phrase, count in sorted(phrases.items(), key=lambda x: (x[1], len(x[0])), reverse=True):
+        if len(probes) >= 12 or count < 2:
+            break
+        if not any(phrase in other for other in probes):
+            probes.append(phrase)
+    # 保留少量较长的重复短语，避免标题中的常见虚词被全部降权。
+    repeated = [g for g in counts if len(g) >= 5 and len(windows[g]) >= 2]
+    for phrase in sorted(repeated, key=lambda g: (len(windows[g]), len(g)), reverse=True):
+        if len(probes) >= 4 or len(probes) >= limit:
+            break
+        if not any(phrase in other for other in probes):
+            probes.append(phrase)
+    for phrase in sorted(counts, key=weight, reverse=True):
+        if len(probes) >= limit:
+            break
+        if any((phrase in other or other in phrase) and counts[phrase] == counts[other]
+               for other in probes):
+            continue
+        probes.append(phrase)
+    return [q for q in probes[:limit] if not _SKIP_QUERY.search(q)]
+
+
+def _sample_terms(texts, limit=12):
+    """保留原始采样窗口的重复词，避免全段加入的大量短块淹没弱线索。"""
+    counts, windows = Counter(), defaultdict(set)
+    for i, text in enumerate(texts):
+        for line in re.findall(r"[一-鿿぀-ヿ가-힣]+", text):
+            for width in range(2, 6):
+                for j in range(len(line) - width + 1):
+                    token = line[j:j+width]
+                    if (len(set(token)) < 2 or token[0] in "的了是也就很把在有都和我你他她吧么而着"
+                            or token[-1] in "的了是也就很把在有都和着个又却还让那"):
+                        continue
+                    counts[token] += 1
+                    windows[token].add(i)
+    terms = []
+    for term in sorted(counts, key=lambda t: (len(windows[t]), min(5, counts[t]), len(t)), reverse=True):
+        if counts[term] < 2 or len(terms) >= limit:
+            break
+        if _SKIP_QUERY.search(term) or any(term in t and counts[term] == counts[t] for t in terms):
+            continue
+        terms.append(term)
+    return terms
+
+
+def _word_sequences(text):
+    words = re.findall(r"[a-z]+", text.casefold())
+    return set(zip(words, words[1:], words[2:]))
+
+
+def _display_title(title):
+    """仅折叠曲名本身的重复括注，保留版本、外语别名等有意义的内容。"""
+    match = re.fullmatch(r"(.+?)\s*[(（]([^()（）]+)[)）]", title.strip())
+    if match and _candidate_key(match[1], "") == _candidate_key(match[2], ""):
+        return match[1].strip()
+    return title.strip()
+
+
+def _spoken_context(video, work_dir, start, end, lang):
+    """只用已有的原声音轨。在内存中处理候选附近的短报幕，不写聊天文本缓存。"""
+    if not work_dir:
+        return []
+    from .detect import audio_cache_path
+    import soundfile as sf
+
+    try:
+        audio = audio_cache_path(work_dir, video)
+        if not audio.is_file():
+            return []
+        blocks = []
+        with sf.SoundFile(audio) as source, tempfile.TemporaryDirectory(dir=work_dir) as tmp:
+            wav = Path(tmp) / "context.wav"
+            for left, right in ((start - 90, start + 10), (end - 5, end + 35)):
+                for pos in range(int(left), int(right), 20):
+                    if pos < 0 or pos * source.samplerate >= len(source):
+                        blocks.append("")
+                        continue
+                    source.seek(pos * source.samplerate)
+                    sf.write(wav, source.read(source.samplerate * 20, dtype="float32"),
+                             source.samplerate, subtype="FLOAT")
+                    blocks.append(transcribe(wav, lang=lang))
+        return blocks
+    except (OSError, sf.LibsndfileError):
+        return []
+
+
+def cross_terms(spoken, sung, limit=12):
+    """从演唱转写中筛选报幕也出现过的片段。不会把独有的聊天内容发给检索服务。"""
+    counts = Counter()
+    for text in [''.join(sung)]:
+        for line in re.findall(r"[一-鿿぀-ヿ가-힣]+", text):
+            for width in range(2, min(8, len(line)) + 1):
+                counts.update(line[i:i+width] for i in range(len(line)-width+1))
+    support = Counter()
+    for text in spoken:
+        text = re.sub(r'\s+', '', text)
+        if not text:
+            continue
+        for term, n in counts.items():
+            if (term not in text or len(set(term)) < 2 or _SKIP_QUERY.search(term)
+                    or len(term) == 2 and any(c in _CJK_EDGE for c in term)):
+                continue
+            support[term] += 2 + min(n, 3) + len(term) + (len(text) <= 20)
+    terms = []
+    for term, _ in support.most_common():
+        if len(terms) >= limit:
+            break
+        if not any(term in other and len(term) >= 3 for other in terms):
+            terms.append(term)
+    return terms
+
+
+def announced_title(spoken):
+    """只在整句是明确简短的报幕时保留本地提示。"""
+    for text in reversed(spoken[:5]):
+        sentence = text.strip().strip("。！？!?，,. ")
+        match = re.fullmatch(
+            r"(?:好[的了]?|接下来|下面|那就|来)?(?:给大家|为大家)?"
+            r"(?:下一首(?:歌)?|来一首|唱一首|带来一首|这首歌叫做?)"
+            r"(?:是|叫做?|唱)?([一-鿿ぁ-ヿ]{2,8})", sentence)
+        if not match:
+            continue
+        title = match[1]
+        if not re.search("什么|哪首|一首|大家|你们|一下|怎么|有没有|然后|这个|那个|谢谢|好的|不会|想听|可以|还有|要不要|[吗呢吧呀啊哦]$", title):
+            return title
+    return ""
+
+
+def _grams(text, width=3):
+    text = _KEEP_CHARS_RE.sub("", unicodedata.normalize("NFKC", text).casefold())
+    return {text[i:i + width] for i in range(len(text) - width + 1)}
+
+
+def _verify_tracks(results, texts):
+    """在多个转写块中核对歌词。歌名相似、反复查到同一结果均不能单独作为依据。"""
+    pieces = [_grams(text) for text in texts]
+    all_grams = set().union(*pieces)
+    long_grams = set().union(*(_grams(t, 6) for t in texts))
+    phrases = set().union(*(_word_sequences(t) for t in texts))
+    letters = sum(len(re.findall("[a-zA-Z]", t)) for t in texts)
+    latin = len(phrases) >= 10 and letters > sum(map(len, texts)) / 2
+    merged = {}
+    for item in results:
+        lyrics = item.get("plainLyrics") or ""
+        if not lyrics:
+            continue
+        title, artist = _display_title(item["title"]), item["artist"]
+        key = _candidate_key(title, artist)
+        if not key[0]:
+            continue
+        hits = all_grams & _grams(lyrics)
+        if len(hits) < 6:
+            continue
+        shared = [len(block & hits) for block in pieces]
+        support = sum(n >= 3 for n in shared)
+        longer = len(long_grams & _grams(lyrics, 6))
+        if not support or (not longer and len(hits) < 10):
+            continue
+        if len(hits) < MIN_LYRIC_COVERAGE * len(all_grams):
+            continue
+        if latin:
+            # 英文的三字母组合非常常见，要求有独立的连续单词证据。
+            matched = len(phrases & _word_sequences(lyrics))
+            if matched < 5:
+                continue
+        coverage = sum(min(.8, n / max(24, len(block))) for n, block in zip(shared, pieces))
+        if coverage + .15 * support < .35:
+            continue
+        strength = coverage + .15 * support + .05 * min(80, longer)
+        if latin:
+            strength = matched / 3 + .01 * longer
+        entry = merged.setdefault(key, dict(title=title, artist=artist, strength=0.,
+                                            sources=set(), queries=set()))
+        entry["sources"].add(item["source"])
+        entry["queries"].add(item["query_index"])
+        if strength > entry["strength"]:
+            entry.update(strength=strength, support=support, sim=len(hits) / len(all_grams))
+
+    ranked = sorted(merged.values(), key=lambda x: (-x["strength"], -x["sim"]))
+    selected = []
+    seen = set()
+    for entry in ranked:
+        title = _candidate_key(entry["title"], "")[0]
+        if title in seen:
+            continue
+        seen.add(title)
+        score = entry["strength"] / (entry["strength"] + 2)
+        selected.append(dict(title=entry["title"], artist=entry["artist"],
+                             score=round(score, 3), sim=round(entry["sim"], 3),
+                             confidence=confidence_of_score(score), support=entry["support"],
+                             sources=sorted(entry["sources"]), hit_count=len(entry["queries"])))
+        if len(selected) >= MAX_CANDIDATES:
+            break
+    return selected
 
 
 def _rank_candidates(results, texts):
@@ -757,44 +1033,205 @@ def _rank_candidates(results, texts):
     return selected[:MAX_CANDIDATES]
 
 
-def transcribe_segment(video, start, end, lang="auto", work_dir=None, progress_cb=None):
-    """提取整段人声，按停顿分段转写，返回非空文本列表。"""
+def transcribe_segment(video, start, end, lang="auto", work_dir=None, progress_cb=None, segments=None):
+    """提取整段人声，按不超过十秒的小块转写，返回非空文本列表。"""
     return _with_vocals(
         video, start, end, work_dir, progress_cb,
         lambda vocals_path: _transcribe_vocals(
             video, vocals_path, start, [(start, end)], lang=lang,
-            work_dir=work_dir, progress_cb=progress_cb,
+            work_dir=work_dir, progress_cb=progress_cb, short_chunks=True, segments=segments,
         ),
     )
 
 
-def recognize_segment(video, start, end, lang="auto", work_dir=None, progress_cb=None):
+_NETEASE_API = "https://music.163.com/api/search/get/web"
+_netease_lock = threading.Lock()
+_netease_next = 0.
+
+
+def _lyric_terms(texts, limit=5):
+    """轮流选各采样窗口中的短句，整块过滤明显的聊天和联系方式。"""
+    groups = []
+    for text in texts:
+        if _SKIP_QUERY.search(text) or re.search(
+                "老师|哥哥|姐姐|同学|宝宝|老板|粉丝|唱一首|礼物|这个歌|这首歌|下一个|名字|朋友们|大家好|点歌|地址|手机号|身份证", text):
+            continue
+        groups.append(build_queries(text))
+    terms = []
+    for i in range(N_QUERIES):
+        for group in groups:
+            if i >= len(group):
+                continue
+            query = group[i]
+            if (5 <= len(query) <= 34 and len(set(query)) >= 4
+                    and not re.search(r"\d|@|https|www|[^\w ]", query, re.I)
+                    and not _SKIP_QUERY.search(query) and query not in terms):
+                terms.append(query)
+                if len(terms) >= limit:
+                    return terms
+    return terms
+
+
+def _netease_hits(client, query, index):
+    """只读取公开搜索的文字结果，不拉取音频或访问歌曲页。"""
+    global _netease_next
+    with _netease_lock:
+        delay = _netease_next - time.monotonic()
+        if delay > 6:
+            raise RuntimeError("网易云文字检索暂不可用")
+        if delay > 0:
+            time.sleep(delay)
+        try:
+            response = client.get(_NETEASE_API, params=dict(s=query, type=1006, limit=12, offset=0))
+            response.raise_for_status()
+            data = response.json()
+            if not isinstance(data, dict) or data.get("code") != 200:
+                raise ValueError()
+        except (ValueError, httpx.HTTPError):
+            _netease_next = time.monotonic() + 300
+            raise RuntimeError("网易云文字检索暂不可用") from None
+        _netease_next = time.monotonic() + 6
+    result = data.get("result")
+    songs = result.get("songs") if isinstance(result, dict) else None
+    hits = []
+    for song in songs if isinstance(songs, list) else []:
+        if not isinstance(song, dict) or not isinstance(song.get("name"), str):
+            continue
+        lines = song.get("lyrics")
+        if not isinstance(lines, list):
+            continue
+        text = " ".join(line for line in lines if isinstance(line, str))
+        text = html.unescape(re.sub(r"<[^>]+>", "", text))
+        artists = song.get("artists") if isinstance(song.get("artists"), list) else []
+        artist = next((a["name"] for a in artists if isinstance(a, dict)
+                       and isinstance(a.get("name"), str)), "")
+        if text:
+            hits.append(dict(title=song["name"], artist=artist or "", source="netease",
+                             query_index=index, plainLyrics=text))
+    return hits
+
+
+def _song_versions(candidates):
+    """仅移除明确的版本后缀，搜索返回的完整曲名仍可查看。"""
+    seen, selected = set(), []
+    for item in candidates:
+        raw = item["title"]
+        title = re.sub(r"\s*[(（](?:live(?:版)?|dj[^()（）]*|现场版|翻唱版|伴奏版)[)）]$",
+                       "", raw, flags=re.I).strip() or raw
+        key = _candidate_key(title, "")[0]
+        if key not in seen:
+            seen.add(key)
+            selected.append(dict(item, title=title, original_title=raw))
+    return selected
+
+
+def _search_netease(terms, evidence, progress_cb):
+    results, candidates = [], []
+    with httpx.Client(headers={"Referer": "https://music.163.com/"}, timeout=7) as client:
+        for index, term in enumerate(terms):
+            if progress_cb:
+                progress_cb(f"网易云文字检索 {index + 1}/{len(terms)}，正在核对歌词…")
+            try:
+                results.extend(_netease_hits(client, term, index))
+            except RuntimeError:
+                if not candidates:
+                    raise
+                if progress_cb:
+                    progress_cb("网易云文字检索暂不可用，保留已有结果")
+                break
+            candidates = _verify_tracks(results, evidence)
+            if candidates and candidates[0]["sim"] >= .22 and candidates[0]["score"] >= .68:
+                break
+    return _song_versions(candidates)
+
+
+def recognize_segment(video, start, end, lang="auto", work_dir=None, progress_cb=None,
+                      use_netease=False):
     """识别单个 [start, end) 秒段的歌名。
 
-    整段人声只分离一次，再从前、中、后窗口转写并统一检索。返回
+    整段人声只分离一次，结合采样窗口和连续短块统一检索。返回
     {"transcript", "query", "candidates"}，候选按综合得分降序。
     """
     windows = recognition_windows(start, end)
-    texts = _with_vocals(
-        video, start, end, work_dir, progress_cb,
-        lambda vocals_path: _transcribe_vocals(
-            video, vocals_path, start, windows, lang=lang,
-            work_dir=work_dir, progress_cb=progress_cb,
-        ),
-    )
+
+    def read_windows(vocals_path):
+        def read(ranges, short):
+            return _transcribe_vocals(video, vocals_path, start, ranges, lang=lang,
+                                      work_dir=work_dir, progress_cb=progress_cb,
+                                      short_chunks=short)
+        sampled = read(windows, False)
+        short = read([(start, end)], True) if end - start > 10 else []
+        return sampled, short
+
+    texts, short = _with_vocals(video, start, end, work_dir, progress_cb, read_windows)
+    return identify_texts(texts, short, progress_cb,
+                          lambda: _spoken_context(video, work_dir, start, end, lang),
+                          use_netease=use_netease)
+
+
+def identify_texts(texts, short, progress_cb=None, context=None, use_netease=False):
+    """根据本地转写查找歌名。仅接收文本，避免把素材文件名用作检索线索。"""
+    evidence = short + texts
+    terms = title_queries(evidence)
     queries = []
     for text in texts:
         for query in build_queries(text):
-            if query not in queries:
+            if query not in queries and not _SKIP_QUERY.search(query):
                 queries.append(query)
 
-    if not queries:
-        return {"transcript": " / ".join(texts), "query": "", "candidates": []}
+    transcript = " / ".join(texts or short)
+    notice = ""
+    if use_netease:
+        probes = _lyric_terms(texts)
+        try:
+            matches = _search_netease(probes, evidence, progress_cb) if probes else []
+        except RuntimeError:
+            matches = []
+            notice = "网易云暂不可用，已切换默认来源"
+            if progress_cb:
+                progress_cb(notice)
+        if matches:
+            return {"transcript": transcript, "query": " | ".join(probes),
+                    "reason": "", "candidates": matches}
+    if not terms and not queries:
+        return {"transcript": transcript, "query": "", "candidates": [],
+                "reason": "没有可用的查询词" if transcript else "未识别到歌词"}
 
-    results = search_lyrics_many(queries)
-    candidates = _rank_candidates(results, texts)
+    if progress_cb:
+        progress_cb("人声转写完成，正在检索歌名并核对歌词…")
+    terms = terms or queries[:5]
+    results = search_lyrics_many(queries, title_terms=terms)
+    candidates = _verify_tracks(results, evidence)
+    if not candidates:
+        extra = _sample_terms(texts)
+        if extra:
+            if progress_cb:
+                progress_cb("首轮证据不足，复查采样窗口中的重复词…")
+            # q 同时检索专辑等元数据，与只查 track_name 的返回顺序不同。
+            results.extend(search_lyrics_many(extra, top_k=20, lrclib_only=True))
+            candidates = _verify_tracks(results, evidence)
+            terms.extend(q for q in extra if q not in terms)
+    if not candidates and _genius_token():
+        candidates = _rank_candidates([r for r in results if r["source"] == "genius"], texts or short)
+    if not candidates and context:
+        if progress_cb:
+            progress_cb("未找到可靠曲目，正在本地核对报幕…")
+        spoken = context()
+        hints = cross_terms(spoken, evidence)
+        if hints:
+            matched = search_lyrics_many([], title_terms=hints)
+            results.extend(matched)
+            candidates = _verify_tracks(matched, evidence)
+            terms.extend(q for q in hints if q not in terms)
+        title = announced_title(spoken)
+        if not candidates and title:
+            candidates = [dict(title=title, artist="", score=0., sim=0., confidence="低",
+                               sources=["announcement"], hit_count=1)]
     return {
-        "transcript": " / ".join(texts),
-        "query": " | ".join(queries),
+        "transcript": transcript,
+        "query": " | ".join(terms),
+        "reason": "" if candidates else ("歌词证据不足" if results else "未检索到可用曲目"),
+        "notice": notice,
+        "track_count": len(results),
         "candidates": candidates,
     }

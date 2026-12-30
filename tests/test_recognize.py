@@ -12,6 +12,16 @@ from amc import recognize, vocals
 
 
 class TranscriptionTests(unittest.TestCase):
+    def test_all_search_errors_differ_from_no_match(self):
+        async def run():
+            with patch.object(recognize, "_search_lrclib_async",
+                              AsyncMock(side_effect=RuntimeError("offline"))):
+                with self.assertRaisesRegex(RuntimeError, "服务不可用"):
+                    await recognize._search_many_async(object(), ["test"], 5, None)
+                with patch.object(recognize, "_search_genius_async", AsyncMock(return_value=[])):
+                    self.assertEqual(await recognize._search_many_async(object(), ["test"], 5, "token"), [])
+        asyncio.run(run())
+
     def test_chunks_cover_every_sample_without_overlap_or_long_inputs(self):
         sr = 16000
         for duration in (0, 0.01, 15, 30, 30.01, 31, 35, 60, 125.7):
@@ -51,7 +61,7 @@ class TranscriptionTests(unittest.TestCase):
         def asr(path, lang):
             audio, sr = sf.read(path)
             self.assertEqual(sr, 16000)
-            self.assertLessEqual(len(audio), 30 * sr)
+            self.assertLessEqual(len(audio), 10 * sr)
             self.assertTrue(np.all(audio == 0.125))
             self.assertEqual(lang, 'ja')
             seen.append(len(audio))
@@ -61,7 +71,12 @@ class TranscriptionTests(unittest.TestCase):
                 patch.object(recognize, 'segment_wav', side_effect=extract_mix), \
                 patch.object(vocals, 'extract_vocals', side_effect=separate), \
                 patch.object(recognize, 'transcribe', side_effect=asr):
-            result = recognize.transcribe_segment('video', 100, 165, lang='ja', work_dir=work)
+            segments = []
+            result = recognize.transcribe_segment('video', 100, 165, lang='ja', work_dir=work,
+                                                  segments=segments)
+            self.assertEqual(segments[0]["start"], 100)
+            self.assertEqual(segments[-1]["end"], 165)
+            self.assertTrue(all(a["end"] == b["start"] for a,b in zip(segments, segments[1:])))
             self.assertEqual(result, ['recognized'] * len(seen))
             self.assertEqual(sum(seen), 65 * 16000)
             self.assertFalse(any(
@@ -163,6 +178,124 @@ class TranscriptionTests(unittest.TestCase):
 
 
 class SearchAndScoringTests(unittest.TestCase):
+    def test_lyric_search_excludes_chat_and_requires_opt_in(self):
+        texts = ["欢迎大家来到山谷间的绿色树梢", "清晨微风渐渐吹散林中的白雾"]
+        probes = recognize._lyric_terms(texts)
+        self.assertTrue(probes)
+        self.assertTrue(all(t in texts[1] for t in probes))
+        with patch.object(recognize, "_search_netease", return_value=[]) as extra, \
+                patch.object(recognize, "search_lyrics_many", return_value=[]) as default:
+            recognize.identify_texts(texts, [])
+            extra.assert_not_called()
+            default.reset_mock()
+            recognize.identify_texts(texts, [], use_netease=True)
+            extra.assert_called_once()
+            self.assertTrue(default.called)
+
+    def test_lyric_search_verifies_snippets_and_keeps_version(self):
+        text = "清晨微风渐渐吹散林中的白雾月亮透过竹林"
+        song = dict(name="竹林 (Live)", artists=[], lyrics=["<em>" + text + "</em>"])
+        with patch.object(recognize, "_netease_next", 0), \
+                patch.object(recognize.httpx, "Client") as client, \
+                patch.object(recognize, "search_lyrics_many") as default:
+            request = client.return_value.__enter__.return_value.get
+            request.return_value.json.return_value = dict(code=200, result=dict(songs=[song]))
+            result = recognize.identify_texts([text], [], use_netease=True)
+            default.assert_not_called()
+            best = result["candidates"][0]
+            self.assertEqual(best["title"], "竹林")
+            self.assertEqual(best["original_title"], "竹林 (Live)")
+            self.assertNotIn("plainLyrics", best)
+            self.assertEqual(request.call_args.kwargs["params"]["type"], 1006)
+
+    def test_lyric_search_stops_after_service_refusal(self):
+        with patch.object(recognize, "_netease_next", 0), \
+                patch.object(recognize.httpx, "Client") as client:
+            request = client.return_value.__enter__.return_value.get
+            request.return_value.json.return_value = dict(code=405)
+            with patch.object(recognize, "search_lyrics_many", return_value=[]):
+                for _ in range(2):
+                    result = recognize.identify_texts(["清晨微风渐渐吹散林中的白雾"], [], use_netease=True)
+                    self.assertIn("切换默认来源", result["notice"])
+            request.assert_called_once()
+
+    def test_title_search_uses_track_field_instead_of_raw_text(self):
+        client = object()
+        with patch.object(recognize, "_search_lrclib_async", AsyncMock(return_value=[])) as lookup:
+            asyncio.run(recognize._search_many_async(
+                client, ["未筛选文本"], 5, None, title_terms=["微风"]))
+        lookup.assert_awaited_once_with(client, "微风", 0, 20, field="track_name")
+
+    def test_announcement_windows_only_read_existing_audio(self):
+        from amc.detect import audio_cache_path
+        with tempfile.TemporaryDirectory() as work, patch.object(
+                recognize, "transcribe", return_value="下一首微风") as asr:
+            video = Path(work) / "clip.mp4"
+            video.touch()
+            self.assertEqual(recognize._spoken_context(video, work, 10, 40, "auto"), [])
+            sf.write(audio_cache_path(work, video), np.zeros(41 * 16000), 16000)
+            blocks = recognize._spoken_context(video, work, 10, 40, "auto")
+            self.assertEqual(asr.call_count, 2)
+            self.assertEqual(recognize.announced_title(blocks), "微风")
+            self.assertEqual(len(list(Path(work).iterdir())), 2)
+
+    def test_title_queries_prefer_repeated_clues_and_limit_requests(self):
+        texts = ["在山间等一阵微风", "微风吹过海面", "听见微风的声音"]
+        result = recognize.title_queries(texts, limit=5)
+        self.assertIn("微风", result)
+        self.assertLessEqual(len(result), 5)
+        self.assertEqual(len(result), len(set(result)))
+        self.assertFalse(any("电话" in s for s in recognize.title_queries(["电话号码"] * 3)))
+
+    def test_title_only_is_not_lyric_evidence(self):
+        hit = dict(source="lrclib", title="林间晨光", artist="A", query_index=1,
+                   plainLyrics="湖畔的树叶摇曳远山映在水中")
+        self.assertEqual(recognize._verify_tracks([hit], ["林间晨光"] * 4), [])
+        self.assertEqual(recognize._display_title("林间晨光 (林间晨光)"), "林间晨光")
+        self.assertEqual(recognize._display_title("林间晨光 (现场版)"), "林间晨光 (现场版)")
+
+    def test_word_sequence_check_rejects_english_letter_collisions(self):
+        texts = ["silver copper amber velvet island mirror jasmine",
+                 "copper velvet meadow silver island mountain candle"]
+        hit = dict(source="lrclib", title="sample", artist="A", query_index=0,
+                   plainLyrics=" ".join(reversed(" ".join(texts).split())))
+        self.assertEqual(recognize._verify_tracks([hit], texts), [])
+        hit["plainLyrics"] = " ".join(texts)
+        self.assertEqual(recognize._verify_tracks([hit], texts)[0]["support"], 2)
+
+    def test_identification_retries_metadata_and_deduplicates_titles(self):
+        texts = ["微风掠过山谷间的绿色树梢", "清晨微风渐渐吹散林中的白雾"]
+        item = dict(source="lrclib", title="微风 (微风)", artist="A", query_index=0,
+                    plainLyrics=" ".join(texts))
+        with patch.object(recognize, "search_lyrics_many",
+                          side_effect=[[], [item, dict(item, title="微风", artist="B")]]) as lookup:
+            result = recognize.identify_texts(texts, [], context=lambda: self.fail("unneeded ASR"))
+        self.assertIn("title_terms", lookup.call_args_list[0].kwargs)
+        self.assertTrue(lookup.call_args_list[1].kwargs["lrclib_only"])
+        self.assertEqual([r["title"] for r in result["candidates"]], ["微风"])
+
+    def test_context_only_sends_clues_also_present_in_singing(self):
+        texts = ["微风掠过山谷间的绿色树梢", "清晨微风渐渐吹散林中的白雾"]
+        with patch.object(recognize, "search_lyrics_many", return_value=[]) as lookup:
+            result = recognize.identify_texts(texts, [], context=lambda: ["下一首星空", "微风"])
+        self.assertEqual(lookup.call_args.kwargs["title_terms"], ["微风"])
+        self.assertNotIn("星空", str(lookup.call_args_list))
+        self.assertEqual(result["candidates"][0]["sources"], ["announcement"])
+        self.assertEqual(result["candidates"][0]["title"], "星空")
+        self.assertFalse(recognize.announced_title(["下一首唱什么", "来一首好不好啊"]))
+
+    def test_one_short_match_in_long_unrelated_segment_is_rejected(self):
+        text = "微风掠过山谷间的绿色树梢"
+        item = dict(source="lrclib", title="微风", artist="A", query_index=0, plainLyrics=text)
+        unrelated = "".join(map(chr, range(20000, 20100)))
+        self.assertFalse(recognize._verify_tracks([item], [text, unrelated]))
+        self.assertTrue(recognize._verify_tracks([item], [text, unrelated[:65]]))
+
+    def test_empty_asr_does_not_send_queries(self):
+        with patch.object(recognize, "search_lyrics_many") as lookup:
+            self.assertEqual(recognize.identify_texts([], [])["reason"], "未识别到歌词")
+            lookup.assert_not_called()
+
     def test_local_f1_penalizes_short_accidental_matches(self):
         exact = '这是用于测试的完整歌词包含很多上下文和更多内容'
         lyrics = exact + '爱情只是其中普通词语'

@@ -4,208 +4,42 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AutoMusicCut — 唱歌片段剪切</title>
-<style>
-:root { color-scheme: dark; --bg: #1e1e2e; --surface: #181825; --line: #38394d;
-        --text: #cdd6f4; --muted: #a6adc8; --accent: #a6e3a1; }
-* { box-sizing: border-box; margin: 0; padding: 0; }
-body { font-family: "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 14px;
-       background: var(--bg); color: var(--text); display: flex; flex-direction: column;
-       height: 100dvh; }
-header { padding: 20px 24px 16px; background: #181825; border-bottom: 1px solid var(--line); }
-.brand-row, .source-row, .panel-heading, .panel-actions { display: flex; align-items: center; gap: 12px; }
-.brand-row { justify-content: space-between; margin-bottom: 18px; }
-header h1 { font-size: 22px; letter-spacing: -.025em; color: #f5c2e7; }
-.brand-copy { display: flex; align-items: baseline; gap: 16px; }
-.subtitle, .panel-note, .source-note { color: var(--muted); font-size: 12px; line-height: 1.7; }
-.workflow { display: flex; gap: 18px; list-style: none; color: var(--muted); font-size: 12px; }
-.workflow li { display: flex; align-items: center; gap: 7px; }
-.workflow span { width: 22px; height: 22px; display: grid; place-items: center; border: 1px solid #585b70; border-radius: 50%; font-variant-numeric: tabular-nums; }
-.source-row { flex-wrap: wrap; }
-.source-field { flex: 1; min-width: 220px; display: flex; align-items: center; gap: 12px; }
-#video-path { flex: 1; min-width: 0; }
-.source-note { margin-top: 9px; }
-.player-toggle { display: flex; align-items: center; gap: 7px; color: var(--muted); cursor: pointer; margin-left: 8px; }
-input[type=checkbox] { accent-color: var(--accent); width: 16px; height: 16px; }
-input[type=text], input[type=number] { background: #313244; color: #cdd6f4;
-         border: 1px solid #585b70; border-radius: 6px; padding: 8px 10px; font: inherit; }
-input::placeholder { color: #a6adc8; }
-button { background: #45475a; color: #cdd6f4; border: 1px solid transparent; border-radius: 6px;
-         padding: 8px 12px; min-height: 36px; cursor: pointer; font: inherit; font-size: 12px;
-         transition: background .15s ease, border-color .15s ease; white-space: nowrap; }
-button:hover { background: #6c7086; }
-button:active { background: #585b70; }
-button:disabled { opacity: .5; cursor: not-allowed; }
-:focus-visible { outline: 2px solid #89b4fa; outline-offset: 3px; }
-::selection { background: #89b4fa; color: #11111b; }
-input { caret-color: var(--accent); }
-* { scrollbar-width: thin; scrollbar-color: #585b70 #181825; }
-button.primary { background: #a6e3a1; color: #1e1e2e; }
-button.primary:hover { background: #b8eeb2; }
-button.del-row { background: transparent; color: #f38ba8; }
-button.del-row:hover { background: #463040; }
-main { flex: 1; min-height: 0; display: flex; gap: 16px; padding: 20px 24px; overflow: hidden; }
-.panel { background: #181825; border: 1px solid var(--line); border-radius: 12px;
-         display: flex; flex-direction: column; overflow: hidden; min-width: 0; }
-#panel-cand { flex: 1.15; }
-#panel-songs { flex: 1; }
-.panel-heading { justify-content: space-between; padding: 18px 18px 12px; flex-wrap: wrap; }
-.panel h2 { font-size: 16px; font-weight: 600; color: #cdd6f4; }
-.panel-note { margin-top: 4px; }
-.panel-actions { flex-wrap: wrap; padding: 14px 18px; border-top: 1px solid var(--line); }
-.action-spacer { flex: 1; }
-#save-state { color: var(--muted); font-size: 12px; }
-#save-state.dirty { color: #f9e2af; }
-.tbl-wrap { flex: 1; overflow: auto; min-height: 120px; }
-table { width: 100%; border-collapse: collapse; }
-th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid #313244;
-         white-space: nowrap; font-variant-numeric: tabular-nums; }
-th { position: sticky; top: 0; z-index: 1; background: #222233; color: #a6adc8; font-weight: 500; font-size: 12px; }
-td[colspan] { padding: 52px 20px; text-align: center; white-space: normal; color: var(--muted); line-height: 1.9; }
-td[colspan] strong { display: block; font-size: 15px; color: var(--text); font-weight: 500; margin-bottom: 6px; }
-#tbl-songs .in-name { min-width: 140px; }
-#tbl-songs .in-start, #tbl-songs .in-end { width: 98px; font-variant-numeric: tabular-nums; }
-#tbl-cand td:last-child { white-space: normal; min-width: 165px; }
-#tbl-cand td button { margin: 2px 0; padding: 6px 8px; min-height: 32px; }
-#tbl-cand .add-cand { color: #a6e3a1; border-color: #526650; background: transparent; }
-#tbl-cand .add-cand:hover { background: #2e4035; }
-tr.cand { cursor: pointer; }
-tr.cand:hover { background: #313244; }
-tr.selected { background: #303a4f; }
-td input { width: 100%; min-width: 60px; }
-td.jump { cursor: pointer; }
-td.jump:hover { color: #89b4fa; text-decoration: underline; }
-.conf-高 { color: #a6e3a1; }
-.conf-中 { color: #f9e2af; }
-.conf-低 { color: #f38ba8; }
-#video-wrap { display: none; position: relative; padding: 12px 16px 8px; background: #11111b;
-              border-top: 1px solid #313244; height: 310px; flex: 0 0 auto; }
-#player-resizer { position: absolute; top: 0; left: 0; right: 0; height: 9px;
-                  cursor: ns-resize; touch-action: none; user-select: none; }
-#player-resizer::after { content: ''; display: block; width: 48px; height: 3px;
-                         margin: 3px auto; border-radius: 2px; background: #585b70; }
-#player-resizer:hover, #player-resizer:focus-visible { background: #313244; }
-#player-layout { display: flex; gap: 12px; align-items: stretch; height: 100%; min-height: 0; }
-#player-column { flex: 2 1 640px; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
-#player { width: 100%; flex: 1; min-height: 0; object-fit: contain; display: block; }
-#player-ctrl { flex-shrink: 0; }
-#player-ctrl { display: flex; gap: 4px; align-items: center; flex-wrap: wrap;
-               margin-top: 6px; }
-#player-ctrl button { padding: 4px 9px; font-size: 12px; }
-#player-ctrl button.active { background: #89b4fa; color: #1e1e2e; }
-#player-ctrl .sep { width: 1px; height: 18px; background: #45475a; margin: 0 4px; }
-#player-time { font-variant-numeric: tabular-nums; color: #a6adc8; font-size: 12px; }
-#transcript-panel { flex: 1 1 320px; min-width: 0; min-height: 0; background: #181825;
-                    border: 1px solid #313244; border-radius: 6px; display: flex;
-                    flex-direction: column; overflow: hidden; }
-#transcript-head { padding: 7px 10px; color: #89b4fa; font-size: 13px; display: flex;
-                   align-items: center; gap: 8px; border-bottom: 1px solid #313244; }
-#btn-copy-transcript-panel { padding: 3px 8px; font-size: 12px; }
-#transcript-tabs { display: flex; gap: 4px; overflow-x: auto; padding: 6px 7px 0;
-                   border-bottom: 1px solid #313244; }
-#transcript-head, #transcript-tabs { flex-shrink: 0; }
-@media (max-width: 700px) {
-  #player-layout { flex-direction: column; }
-  #player-column, #transcript-panel { flex: 1 1 0; }
-}
-.transcript-tab { flex: 0 0 auto; padding: 4px 8px; font-size: 12px; border-radius: 4px 4px 0 0; }
-.transcript-tab.active { background: #89b4fa; color: #1e1e2e; }
-#transcript-content { flex: 1; overflow: auto; margin: 0; padding: 10px; white-space: pre-wrap;
-                      color: #cdd6f4; font-size: 13px; line-height: 1.6; }
-#transcript-content.empty { color: #a6adc8; }
-#log { position: fixed; left: calc(100% - 432px); top: calc(100% - 170px);
-       width: 420px; z-index: 15; background: #11111b; border: 1px solid #313244;
-       border-radius: 6px; display: none; font-size: 12px; color: #a6adc8;
-       box-shadow: 0 4px 16px rgba(0,0,0,.4); }
-#log-head { display: flex; align-items: center; padding: 6px 10px;
-            border-bottom: 1px solid #313244; color: #89b4fa;
-            font-weight: bold; cursor: move; user-select: none; }
-#log-head .spacer { flex: 1; }
-#log-close { background: none; border: none; color: #a6adc8; cursor: pointer;
-             font-size: 14px; padding: 2px 6px; }
-#log-close:hover { color: #f38ba8; }
-#log-body { overflow: auto; max-height: 130px; padding: 6px 10px; }
-.modal { position: fixed; inset: 0; background: rgba(0,0,0,.55); display: none;
-         align-items: center; justify-content: center; z-index: 10; }
-.modal-box { background: #1e1e2e; border: 1px solid #45475a; border-radius: 12px;
-             width: 560px; max-width: calc(100vw - 32px); max-height: 80dvh; display: flex; flex-direction: column; }
-.modal-head { padding: 8px 12px; display: flex; justify-content: space-between;
-              align-items: center; border-bottom: 1px solid #313244; }
-.modal-list { overflow: auto; flex: 1; padding: 4px 0; }
-.modal-list div { padding: 12px 16px; cursor: pointer; display: flex; gap: 12px;
-                  justify-content: space-between; overflow-wrap: anywhere; }
-#browse-path { overflow-wrap: anywhere; min-width: 0; font-size: 12px; }
-.modal-list div:hover { background: #313244; }
-.dir { color: #89b4fa; }
-.size { color: #a6adc8; font-size: 12px; flex-shrink: 0; }
-#progress { display: none; margin-left: 8px; color: #f9e2af; font-size: 12px; }
-#candidate-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; color: #a6adc8; font-size: 12px;
-                     padding: 0 18px 14px; }
-#candidate-filters label { display: flex; align-items: center; gap: 6px; }
-#candidate-filters input { width: 66px; padding: 6px; }
-#candidate-filter-summary { color: #89b4fa; white-space: nowrap; }
-#btn-clear-candidate-filters { padding: 4px 8px; font-size: 12px; }
-#drop-hint { display: none; position: fixed; inset: 0; z-index: 20; pointer-events: none;
-             background: rgba(166,227,161,.12); border: 3px dashed #a6e3a1;
-             align-items: center; justify-content: center; font-size: 18px; color: #a6e3a1; }
-body.dragging #drop-hint { display: flex; }
-@media (max-width: 1100px) {
-  .brand-copy { align-items: flex-start; flex-direction: column; gap: 3px; }
-  main { gap: 12px; padding: 16px; }
-  .panel-heading, .panel-actions { padding-left: 14px; padding-right: 14px; }
-}
-@media (max-width: 900px) {
-  body { height: auto; min-height: 100dvh; }
-  header { padding: 18px 16px 14px; }
-  main { flex-direction: column; overflow: visible; flex: none; }
-  .panel { flex: none !important; }
-  .tbl-wrap { max-height: 420px; }
-  #video-wrap { flex-shrink: 0; }
-  #log { width: min(420px, calc(100vw - 24px)); left: auto; right: 12px; top: auto; bottom: 12px; }
-}
-@media (max-width: 600px) {
-  .brand-row { align-items: flex-start; flex-direction: column; gap: 12px; }
-  .workflow { gap: 14px; }
-  .source-field { flex-basis: 100%; }
-  .source-field > label { font-size: 12px; }
-  .source-row { gap: 8px; }
-  .player-toggle { margin-left: auto; font-size: 12px; }
-  main { padding: 12px; }
-  button { min-height: 40px; }
-  .panel-actions { gap: 8px; }
-  .action-spacer { display: none; }
-  #save-state { width: 100%; }
-}
-@media (prefers-reduced-motion: reduce) { button { transition: none; } }
-</style>
+<link rel="stylesheet" href="/static/workspace.css">
 </head>
 <body>
-
 <header>
-  <div class="brand-row">
-    <div class="brand-copy"><h1>AutoMusicCut</h1><span class="subtitle">从录播中找到歌曲，试听确认后批量剪切</span></div>
-    <ol class="workflow" aria-label="操作流程"><li><span>1</span>选择视频</li><li><span>2</span>分析与试听</li><li><span>3</span>整理与剪切</li></ol>
-  </div>
-  <div class="source-row">
+  <div class="brand row"><i data-i="wave"></i>AutoMusicCut</div>
+  <div class="row source">
     <div class="source-field"><label for="video-path">视频路径</label><input id="video-path" type="text" placeholder="粘贴本地视频路径，或点击浏览选择"></div>
     <button id="btn-browse">浏览文件</button>
     <button id="btn-analyze" class="primary">开始分析</button>
-    <label class="player-toggle"><input id="chk-player" type="checkbox"> 内嵌播放器</label>
   </div>
-  <div class="source-note">支持拖入视频 · 点击候选段起止时间可定位试听<span id="progress" role="status" aria-live="polite"></span></div>
+  <div class="row options">
+    <label><input id="chk-player" type="checkbox" checked> 内嵌播放器</label>
+    <select id="layout" aria-label="工作区"><option value="a">三栏布局</option><option value="b">横向布局</option><option value="c">自定义布局</option></select>
+ <button id="lock" class="outline" aria-pressed="false">锁定布局</button>
+ <button id="panels"><i data-i="grid"></i>面板</button>
+ <button id="theme" title="切换深浅主题" aria-label="切换深浅主题"><i data-i="sun"></i></button>
+  </div>
 </header>
-
-<main>
-  <div class="panel" id="panel-cand">
-    <div class="panel-heading">
-      <div><h2>候选唱歌段</h2><p class="panel-note">试听起止位置，再将需要的片段加入清单</p></div>
-      <button id="btn-recognize-all">全部识别歌名</button>
-    </div>
+<main id="work">
+ <div id="stage">
+  <div id="layout-tree"></div>
+  <section class="panel" id="panel-cand">
+    <div class="tools">
+      <button id="btn-recognize-all">批量识别歌名</button>
+      <label title="将筛选后的转写短词发送给网易云音乐，未匹配时使用默认来源"><input type="checkbox" id="use-netease" autocomplete="off"> 网易云文字检索</label>
+      <label title="下次分析时，对长段提出拆分建议，将疑似背景音乐和短段单列"><input type="checkbox" id="review-mode" checked> 连歌复核</label>
+      <span id="recognition-state" role="status"></span>
+      <button id="recognition-review" hidden>查看结果</button>
       <div id="candidate-filters">
+        <label><input id="show-review" type="checkbox"> <span id="review-count">含待核对</span></label>
         <label>最短 <input id="filter-min-duration" type="number" min="0" step="0.1" placeholder="秒"> 秒</label>
         <label>最低置信度 <input id="filter-min-confidence" type="number" min="0" max="1" step="0.01" placeholder="0–1"></label>
         <span id="candidate-filter-summary">显示 0 / 0 条</span>
         <button id="btn-clear-candidate-filters" type="button">清除过滤</button>
       </div>
+    </div>
     <div class="tbl-wrap">
       <table id="tbl-cand">
         <thead><tr>
@@ -215,9 +49,13 @@ body.dragging #drop-hint { display: flex; }
         <tbody></tbody>
       </table>
     </div>
-  </div>
-  <div class="panel" id="panel-songs">
-    <div class="panel-heading"><div><h2>剪切清单</h2><p class="panel-note">可编辑歌名与起止时间，保存到 songs.txt</p></div><span id="save-state" role="status">清单已保存</span></div>
+  </section>
+  <section class="panel" id="panel-songs">
+    <div class="tools">
+      <label><input id="export-all" type="checkbox" checked> 全选</label>
+      <span id="export-count"></span><span class="spacer"></span>
+      <span id="save-state" role="status">清单已保存</span>
+    </div>
     <div class="tbl-wrap">
       <table id="tbl-songs">
         <thead><tr>
@@ -231,48 +69,103 @@ body.dragging #drop-hint { display: flex; }
       <button id="btn-add-row">添加片段</button>
       <button id="btn-save-songs" title="Ctrl+S 保存清单">保存清单</button>
       <span class="action-spacer"></span>
-      <button id="btn-cut" class="primary">开始剪切</button>
+      <button id="btn-cut" class="primary">导出所选</button>
+      <button id="export-last" hidden>导出报告</button>
       <button id="btn-open-out">打开输出目录</button>
     </div>
-  </div>
-</main>
-
-<div id="video-wrap">
-  <div id="player-resizer" role="separator" aria-label="调整播放器和歌词区域高度"
-       aria-orientation="horizontal" tabindex="0" title="上下拖动调整高度，也可使用上下方向键"></div>
-  <div id="player-layout">
-    <div id="player-column">
-      <video id="player" controls></video>
-      <div id="player-ctrl">
-        <span id="player-time">00:00:00 / 00:00:00</span>
-        <span class="sep"></span>
+  </section>
+  <section class="panel" id="video-wrap">
+    <video id="player" controls></video>
+    <div id="video-empty">拖入录播，或点击上方「浏览文件」</div>
+  </section>
+  <section class="panel" id="player-ctrl">
+      <div class="play-group">
+        <button id="toggle-play" class="primary">播放</button>
+        <span id="player-time">00:00:00.0 / 00:00:00.0</span>
+      </div>
+      <div class="play-group">
         <button data-seek="-10">-10s</button>
         <button data-seek="-5">-5s</button>
         <button data-seek="-1">-1s</button>
+        <button data-seek="-0.1" title="暂停并后退 0.1 秒">-0.1s</button>
+        <button data-seek="0.1" title="暂停并前进 0.1 秒">+0.1s</button>
         <button data-seek="1">+1s</button>
         <button data-seek="5">+5s</button>
         <button data-seek="10">+10s</button>
-        <span class="sep"></span>
+      </div>
+      <div class="play-group">
         <button data-rate="0.5">0.5×</button>
         <button data-rate="1" class="active">1×</button>
         <button data-rate="1.5">1.5×</button>
         <button data-rate="2">2×</button>
       </div>
-    </div>
-    <aside id="transcript-panel">
-      <div id="transcript-head"><span>转写歌词</span><span style="flex:1"></span>
+  </section>
+  <aside class="panel" id="transcript-panel">
+      <div id="transcript-head" class="row">
+        <button id="full-tab" class="active" type="button">全文</button>
+        <div id="transcript-tabs"></div>
+        <div id="full-tools" class="row">
+          <select id="full-lang" aria-label="原声语言">
+            <option value="auto">自动</option><option value="zh">中文</option>
+            <option value="en">英语</option><option value="ja">日语</option>
+            <option value="ko">韩语</option><option value="yue">粤语</option>
+          </select>
+          <button id="full-start" class="outline" disabled>转写原声</button>
+          <input id="full-search" type="search" placeholder="搜报幕、歌名、歌词" aria-label="搜索原声文字">
+          <span id="full-count"></span>
+          <button id="full-prev" title="上一处 (Shift+Enter)">↑</button>
+          <button id="full-next" title="下一处 (Enter)">↓</button>
+          <label><input id="full-follow" type="checkbox" checked>跟随</label>
+        </div>
         <button id="btn-copy-transcript-panel" type="button">复制</button></div>
-      <div id="transcript-tabs"></div>
-      <pre id="transcript-content" class="empty">点击候选段的“转文字”后，识别结果会显示在这里。</pre>
-    </aside>
-  </div>
-</div>
-<div id="log">
-  <div id="log-head"><span>日志</span><span class="spacer"></span>
-    <button id="log-close" title="收起">✕</button></div>
-  <div id="log-body"></div>
-</div>
+      <div id="full-status" role="status">选择素材后可转写原声，时间按分块显示。</div>
+      <div id="full-list" tabindex="0" aria-label="原声转写片段"></div>
+      <pre id="transcript-content" class="empty" hidden></pre>
+  </aside>
+  <section class="panel" id="log"><div id="log-body"></div></section>
+  <section class="panel" id="wave-panel">
+    <div class="row wave-tools">
+      <span id="wave-status" role="status">打开视频后自动生成波形</span>
+      <button id="wave-clock" title="定位播放指针 · 左右键微调 0.1 秒，Shift 加左右键移动 5 秒">00:00:00.0</button>
+      <button id="wave-play" title="播放或暂停（空格）">播放</button>
+      <select id="wave-speed" aria-label="播放倍速">
+        <option value="0.5">0.5×</option><option value="1" selected>1×</option>
+        <option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option>
+      </select>
+      <button id="wave-select" aria-pressed="false" title="开启后拖动划选，或按住 Shift 拖动">划选</button>
+      <button id="mark-a" title="从播放位置开始新选区">起点 I</button>
+      <button id="mark-b" title="在播放位置结束选区">终点 O</button>
+      <button id="wave-add" disabled>＋ 清单</button>
+      <button id="wave-retry" hidden>重试</button>
+      <button id="wave-overview">概览</button>
+      <button id="wave-out" title="缩小">−</button><button id="wave-in" title="放大">＋</button>
+      <button id="wave-focus">定位选区</button>
+    </div>
+    <canvas id="overview" aria-label="整场录播概览"></canvas>
+    <div id="wave-view">
+      <canvas id="wave-data"></canvas>
+      <canvas id="wave-overlay" aria-label="Shift 拖动划选，I 和 O 设起止，拖动播放指针填入清单时间"></canvas>
+    </div>
+  </section>
+  <section class="panel" id="time-panel">
+    <strong id="edit-source">未选择片段</strong>
+    <label>起点 <button data-adjust="-1">−0.1</button><input id="edit-a" aria-label="选区起点"><button data-adjust="1">+0.1</button></label>
+    <label>终点 <button data-adjust="-1">−0.1</button><input id="edit-b" aria-label="选区终点"><button data-adjust="1">+0.1</button></label>
+    <span id="edit-length"></span>
+    <button id="wave-append" class="primary">＋ 加入清单</button>
+    <button id="wave-undo" title="Ctrl+Z" disabled>撤销</button><button id="wave-redo" title="Ctrl+Y" disabled>重做</button>
+  </section>
+ </div>
+</main>
+<footer>
+  <span class="accent" id="hint"></span>
+  <span id="progress" role="status" aria-live="polite"></span>
+  <progress id="export-progress" hidden max="100" aria-label="整体导出进度"></progress>
+  <span class="spacer"></span><button id="open-log">任务日志</button>
+</footer>
+<div id="menu" hidden></div><div id="dock" hidden></div><div id="ghost" hidden></div><div id="toast" role="status" hidden></div>
 <div id="drop-hint">松开鼠标导入视频</div>
+<div id="wave-ghost" hidden></div>
 
 <div class="modal" id="recognize-modal">
   <div class="modal-box" style="width:640px" role="dialog" aria-modal="true" aria-labelledby="recognize-head">
@@ -280,8 +173,7 @@ body.dragging #drop-hint { display: flex; }
       <span id="recognize-head"></span>
       <button id="btn-recognize-close">关闭</button>
     </div>
-    <div style="padding:8px 12px; border-bottom:1px solid #313244; color:#a6adc8; font-size:12px"
-         id="recognize-transcript"></div>
+    <div id="recognize-transcript"></div>
     <div class="modal-list" id="recognize-list"></div>
   </div>
 </div>
@@ -289,20 +181,91 @@ body.dragging #drop-hint { display: flex; }
 <div class="modal" id="browse-modal">
   <div class="modal-box" role="dialog" aria-modal="true" aria-label="选择视频文件">
     <div class="modal-head">
-      <span id="browse-path"></span>
+      <input id="browse-path" placeholder="输入目录路径，按 Enter" aria-label="浏览目录">
+      <button id="browse-go">前往</button>
       <button id="btn-browse-close">关闭</button>
     </div>
+    <div id="browse-drives" class="row"></div>
+    <input id="browse-filter" type="search" placeholder="在当前目录筛选视频或文件夹" aria-label="筛选目录">
     <div class="modal-list" id="browse-list"></div>
   </div>
 </div>
 
+<dialog id="export-modal" class="export-box" aria-labelledby="export-title">
+  <div class="modal-head"><strong id="export-title">导出设置</strong><button id="export-close">关闭</button></div>
+  <div class="export-body">
+    <div id="export-scope"></div>
+    <div class="export-grid">
+      <label>导出预设<select id="export-mode">
+        <option value="copy">快速无损剪切</option><option value="h264">精确剪切 · H.264</option>
+        <option value="h265">高压缩 · H.265</option><option value="m4a">仅音频 · M4A</option>
+        <option value="mp3">仅音频 · MP3</option><option value="custom">自定义 FFmpeg 参数</option>
+      </select></label>
+      <label>输出格式<select id="export-format"><option value="mp4">MP4</option><option value="m4a">M4A</option><option value="mp3">MP3</option></select></label>
+      <div class="export-wide" id="export-note"></div>
+      <label>视频质量 CRF<input id="export-crf" type="number" min="0" max="51"></label>
+      <label>编码速度<select id="export-speed"></select></label>
+      <label>音频码率<select id="export-rate"></select></label>
+      <label>前后各外扩（秒）<input id="export-pad" type="number" min="0" step="0.1" value="0"></label>
+      <div class="export-wide" id="export-advanced" hidden>
+        <div class="row"><label for="export-params">FFmpeg 输出参数</label>
+          <button id="export-help" aria-label="查看参数帮助" aria-controls="export-tips">?</button>
+        </div>
+        <div id="export-tips">
+          <p><code>-c copy</code> 复制所有流，不可混用质量、速度或码率参数。</p>
+          <p><code>-c:v libx264 -crf 18 -preset veryfast -c:a aac -b:a 192k</code></p>
+          <p>视频编码支持 libx264、libx265 和 copy。CRF 取 0–51，越低通常质量越高。-preset 控制编码速度，-b:v 可替代 CRF 指定码率。</p>
+          <p>音频编码用 -c:a，码率用 -b:a，采样率用 -ar，声道数用 -ac。复制的流不能设置编码参数。</p>
+          <p><code>-vn -c:a aac -b:a 256k</code> 仅音频，选择 M4A。<code>-an -c:v libx264</code> 仅视频。</p>
+          <p>支持 -pix_fmt 和 -movflags +faststart。不要填写 FFmpeg 程序名、文件路径、时间或覆盖选项。</p>
+        </div>
+        <textarea id="export-params" rows="2" maxlength="1024" spellcheck="false"></textarea>
+      </div>
+      <div class="export-wide row"><label for="export-dir">输出目录</label><input id="export-dir" placeholder="当前素材的 result 目录"><button id="export-browse">浏览</button></div>
+      <div class="export-wide" id="export-folders" hidden></div>
+      <label class="export-wide"><input type="checkbox" id="export-overwrite"> 覆盖同名成品（默认跳过）</label>
+    </div>
+    <details id="export-preview"><summary>FFmpeg 命令预览</summary>
+      <small>临时目录以 .amc-TEMP 表示。验证成功后发布到目标路径。</small><pre id="export-commands"></pre>
+    </details>
+    <div id="export-message" role="status"></div>
+  </div>
+  <div class="export-foot">
+    <input id="export-name" placeholder="常用预设名称" maxlength="32" aria-label="常用预设名称">
+    <button id="export-store">保存预设</button><button id="export-default">恢复默认</button>
+    <span class="spacer"></span><button id="export-submit" class="primary">开始导出</button>
+  </div>
+</dialog>
+<dialog class="export-box" id="export-report" aria-label="导出报告">
+  <div class="modal-head"><strong>导出报告</strong><button id="report-close">关闭</button></div>
+  <div class="export-body"><p id="report-summary"></p><div id="report-items"></div><p id="report-path"></p></div>
+</dialog>
+<script src="/static/waveform.js"></script>
+<script src="/static/transcript.js"></script>
 <script>
 const $ = id => document.getElementById(id);
-const fmtH = s => { s = Math.round(s); const h = Math.floor(s/3600), m = Math.floor(s%3600/60), sec = s%60;
-  return `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${String(sec).padStart(2,'0')}`; };
+// 编辑时以十分之一秒为单位，播放器及 API 仍使用秒。
+function formatTicks(ticks, short = false) {
+  const pad = n => String(n).padStart(2, '0');
+  const hours = Math.floor(ticks / 36000);
+  const prefix = short && !hours ? '' : pad(hours) + ':';
+  return prefix + pad(Math.floor(ticks / 600) % 60) + ':' +
+    pad(Math.floor(ticks / 10) % 60) + '.' + ticks % 10;
+}
+const fmtH = (seconds, short = false) => formatTicks(Math.round(seconds * 10), short);
+
+function parseTicks(value) {
+  const text = value.trim();
+  const match = /^(\d{2})(\d{2})(\d{2})(?:\.(\d))?$/.exec(text)
+    || /^(?:(\d+):)?(\d+):(\d+)(?:\.(\d))?$/.exec(text);
+  if (!match || +match[2] >= 60 || +match[3] >= 60) return null;
+  const ticks = Number(match[1] || 0) * 36000 + match[2] * 600 + match[3] * 10 + Number(match[4] || 0);
+  return Number.isSafeInteger(ticks) ? ticks : null;
+}
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
-let currentVideo = localStorage.getItem('amc_video') || '';
+let currentVideo = '';
+try { currentVideo = localStorage.getItem('amc_video') || ''; } catch {}
 let outDir = '';
 let songRevision = 0;
 let songsDirty = false;
@@ -310,6 +273,8 @@ let songsLoaded = false;
 let videoRevision = 0;
 let videoRequest = 0;
 let candidatesRequest = 0;
+const recognition = new Map();
+let batchResults = null, draggedCandidate = null;
 let songsRequest = 0;
 let saveQueue = Promise.resolve();
 const transcriptTabs = new Map();
@@ -327,11 +292,14 @@ function markSongsSaved() {
   $('save-state').textContent = '清单已保存';
   $('save-state').classList.remove('dirty');
 }
-$('tbl-songs').addEventListener('input', markSongsDirty);
+$('tbl-songs').addEventListener('input', e => {
+  if (!e.target.matches('.export-check')) markSongsDirty();
+});
 document.addEventListener('keydown', event => {
+  if (document.querySelector('dialog[open]')) return;
   const modal = Array.from(document.querySelectorAll('.modal')).find(el => el.style.display === 'flex');
   if (event.key === 'Tab' && modal) {
-    const controls = Array.from(modal.querySelectorAll('button, [tabindex="0"]'));
+    const controls = Array.from(modal.querySelectorAll('button, input, [tabindex="0"]'));
     const first = controls[0], last = controls[controls.length - 1];
     if (event.shiftKey && (document.activeElement === first || !modal.contains(document.activeElement))) {
       event.preventDefault(); last.focus();
@@ -343,7 +311,8 @@ document.addEventListener('keydown', event => {
     event.preventDefault();
     $('btn-save-songs').click();
   }
-  if (event.key === 'Escape') {
+  if (event.key === 'Escape' && modal) {
+    event.preventDefault();
     if ($('browse-modal').style.display === 'flex') { closeBrowse(); $('btn-browse').focus(); }
     else if ($('recognize-modal').style.display === 'flex') {
       $('recognize-modal').style.display = 'none';
@@ -367,6 +336,7 @@ function makeKeyboardAction(element, label) {
 }
 
 function candidateMatchesFilters(c) {
+  if (c.review && !$('show-review').checked) return false;
   const minDuration = $('filter-min-duration').valueAsNumber;
   const minConfidence = $('filter-min-confidence').valueAsNumber;
   return (Number.isNaN(minDuration) || c.duration >= minDuration) &&
@@ -420,17 +390,24 @@ async function setVideo(path, reload = false) {
     currentVideo = video;
     outDir = session.result;
     $('video-path').value = video;
-    localStorage.setItem('amc_video', video);
+    try { localStorage.setItem('amc_video', video); } catch {}
     if (changed || reload || !songsLoaded) {
       videoRevision++;
+      recognition.clear();
+      batchResults = draggedCandidate = null;
+      $('recognition-review').hidden = true;
+      $('recognition-state').textContent = '';
+      window.exportUI?.reset();
       songRevision++;
       songsLoaded = false;
       $('btn-add-row').disabled = true;
       resetTranscriptTabs();
+      window.fullTranscript?.open(video);
       $('recognize-modal').style.display = 'none';
       $('tbl-cand').querySelector('tbody').innerHTML = '';
       $('tbl-songs').querySelector('tbody').innerHTML = '';
       markSongsSaved();
+      window.waveEditor?.open(video);
       await Promise.all([loadCandidates(video), loadSongs(video)]);
     }
     initPlayer();
@@ -440,63 +417,39 @@ async function setVideo(path, reload = false) {
     throw error;
   }
 }
-$('video-path').addEventListener('change', () => setVideo($('video-path').value.trim()).catch(reportError));
+function sourcePath() {
+  return $('video-path').value.trim().replace(/^"|"$/g, '');
+}
+$('video-path').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.isComposing && sourcePath()) setVideo(sourcePath()).catch(reportError);
+  if (e.key === 'Escape') $('video-path').value = currentVideo;
+});
+$('video-path').addEventListener('change', () => {
+  if (sourcePath() && sourcePath() !== currentVideo && /\.(mp4|webm|m4v|flv|avi|mkv|mov|ts|wmv)$/i.test(sourcePath()))
+    setVideo(sourcePath()).catch(reportError);
+});
 
 // ---------- 日志 ----------
-function showLog() { $('log').style.display = 'block'; }
-function closeLog() {  // 关闭并清空，避免旧日志堆积再次挡住按钮
-  $('log').style.display = 'none';
-  $('log-body').innerHTML = '';
-}
 function log(msg) {
-  showLog();
   const body = $('log-body');
   const div = document.createElement('div');
   div.textContent = msg;
   body.appendChild(div);
+  if (body.children.length > 1000) body.firstElementChild.remove();
+  $('open-log').title = msg;
+  $('open-log').classList.toggle('accent', $('log').hidden);
   body.scrollTop = body.scrollHeight;
 }
-$('log-close').onclick = closeLog;
-
-// 按住标题栏拖动日志面板，限制在窗口范围内
-(() => {
-  const panel = $('log'), head = $('log-head');
-  let dx = 0, dy = 0, dragging = false;
-  head.addEventListener('mousedown', e => {
-    if (e.target.closest('button')) return;   // 不抢关闭按钮的点击
-    const r = panel.getBoundingClientRect();
-    // 首次拖动把 CSS 的 calc() 定位换算成像素，之后直接改 left/top
-    panel.style.left = r.left + 'px';
-    panel.style.top = r.top + 'px';
-    dx = e.clientX - r.left;
-    dy = e.clientY - r.top;
-    dragging = true;
-    document.body.style.userSelect = 'none';
-    e.preventDefault();
-  });
-  document.addEventListener('mousemove', e => {
-    if (!dragging) return;
-    const left = Math.min(Math.max(0, e.clientX - dx),
-                          window.innerWidth - panel.offsetWidth);
-    const top = Math.min(Math.max(0, e.clientY - dy),
-                         window.innerHeight - panel.offsetHeight);
-    panel.style.left = left + 'px';
-    panel.style.top = top + 'px';
-  });
-  document.addEventListener('mouseup', () => {
-    dragging = false;
-    document.body.style.userSelect = '';
-  });
-})();
 
 // ---------- 任务轮询 ----------
-async function pollTask(taskId, onDone, onError) {
+async function pollTask(taskId, onDone, onError, onProgress) {
   if (!taskId) throw new Error('未能启动任务，请重试');
   let seenMessages = [];
   for (;;) {
     const r = await apiRequest(`/api/task/${taskId}`);
     $('progress').style.display = 'block';
     const msgs = r.messages || [];
+    if (onProgress) onProgress(msgs.at(-1) || '', r.partial || []);
     if (msgs.length) $('progress').textContent = msgs[msgs.length - 1];
     let overlap = Math.min(seenMessages.length, msgs.length);
     while (overlap && !seenMessages.slice(-overlap).every((msg, i) => msg === msgs[i])) overlap--;
@@ -515,13 +468,18 @@ async function pollTask(taskId, onDone, onError) {
 }
 
 // ---------- 候选清单 ----------
+function candidateUrl(video) {
+  return '/api/candidates?video=' + encodeURIComponent(video) + ($('review-mode').checked ? '&review=true' : '');
+}
 async function loadCandidates(video = currentVideo) {
   if (video !== currentVideo) return;
   const revision = videoRevision, request = ++candidatesRequest;
-  const r = video ? await apiRequest(`/api/candidates?video=${encodeURIComponent(video)}`) :
+  const r = video ? await apiRequest(candidateUrl(video)) :
     {exists: false, candidates: []};
   if (video !== currentVideo || revision !== videoRevision || request !== candidatesRequest) return;
   const tb = $('tbl-cand').querySelector('tbody');
+  window.waveEditor?.resetCandidateRows();
+  $('review-count').textContent = '含待核对';
   tb.innerHTML = '';
   if (!r.exists || !r.candidates.length) {
     $('candidate-filter-summary').textContent = '显示 0 / 0 条';
@@ -529,42 +487,58 @@ async function loadCandidates(video = currentVideo) {
     return;
   }
   const candidates = r.candidates.filter(candidateMatchesFilters);
+  $('review-count').textContent = '含待核对 ' + r.candidates.filter(c => c.review).length;
   $('candidate-filter-summary').textContent = `显示 ${candidates.length} / ${r.candidates.length} 条`;
+  if ($('review-mode').checked && !r.reviewed) $('candidate-filter-summary').textContent += ' · 旧候选，重新分析启用复核';
   if (!candidates.length) {
     tb.innerHTML = '<tr><td colspan="7"><strong>没有符合条件的片段</strong>试试降低最短时长或置信度，或点击“清除过滤”。</td></tr>';
     return;
   }
-  for (const c of candidates) {
+  for (const original of candidates) {
     const tr = document.createElement('tr');
     tr.className = 'cand';
+    const c = window.waveEditor?.candidate(original, tr) || original;
     tr.innerHTML = `<td>${c.index}</td>
       <td class="jump" data-t="start" title="跳转到开始时间">${c.start_str}</td>
       <td class="jump" data-t="end" title="跳转到结束时间">${c.end_str}</td>
-      <td>${fmtH(c.duration).slice(3)}</td>
+      <td>时长 ${fmtH(c.duration, true)}</td>
       <td class="conf-${c.confidence}">${c.confidence}</td>
       <td>${c.score.toFixed(2)}</td>
+      <td class="match-name"></td>
       <td><button class="recognize-cand">识别</button> <button class="add-cand">＋清单</button> <button class="transcribe-cand">转文字</button></td>`;
+    c.matchKey = matchKey(original);
+    tr.clip = c;
+    tr.draggable = true;
+    tr.ondragstart = e => {
+      draggedCandidate = c;
+      e.dataTransfer.setData('application/x-amc-candidate', String(c.index));
+      e.dataTransfer.effectAllowed = 'copy';
+    };
+    tr.ondragend = () => { draggedCandidate = null; $('panel-songs').classList.remove('receiving'); };
+    paintMatch(tr);
     tr.onclick = e => {
       if (e.target.closest('button')) return;
       tb.querySelectorAll('.selected').forEach(row => row.classList.remove('selected'));
       tr.classList.add('selected');
+      window.waveEditor?.select(tr);
       // 点开始/结束单元格跳到各自时间，点行内其他位置默认跳到开始
       const cell = e.target.closest('td.jump');
       jumpTo(cell && cell.dataset.t === 'end' ? c.end : c.start);
     };
     tr.querySelectorAll('td.jump').forEach(cell => makeKeyboardAction(cell,
       `试听第 ${c.index} 段${cell.dataset.t === 'end' ? '结束' : '开始'}位置 ${cell.textContent}`));
-    tr.querySelector('.recognize-cand').onclick = () => recognizeSegment(c.start, c.end, c.start_str, c.end_str).catch(reportError);
+    tr.querySelector('.recognize-cand').onclick = () => recognizeSegment(c.start, c.end, c.start_str, c.end_str, c).catch(reportError);
     tr.querySelector('.add-cand').onclick = () => addCandidate(c).catch(reportError);
     tr.querySelector('.transcribe-cand').onclick = () => transcribeSegment(c.start, c.end, c.start_str, c.end_str).catch(reportError);
     tb.appendChild(tr);
   }
 }
 
-['filter-min-duration', 'filter-min-confidence'].forEach(id => {
+['filter-min-duration', 'filter-min-confidence','show-review','review-mode'].forEach(id => {
   $(id).addEventListener('input', () => loadCandidates().catch(reportError));
 });
 $('btn-clear-candidate-filters').onclick = () => {
+  $('show-review').checked = true;
   $('filter-min-duration').value = '';
   $('filter-min-confidence').value = '';
   loadCandidates().catch(reportError);
@@ -582,30 +556,81 @@ async function appendSongRow(name, startStr, endStr) {
   tb.appendChild(songRow(no, {
     name: name || `歌曲${no}`, start_str: startStr, end_str: endStr,
   }));
+  window.waveEditor?.added(tb.lastElementChild);
   markSongsDirty();
   return saveSongs();
 }
 
+function matchKey(c) { return [c.index, c.start, c.end].join(':'); }
+function isAnnouncement(c) { return !!c?.sources?.includes('announcement'); }
+function matchLabel(c) {
+  if (isAnnouncement(c)) return '报幕提示 · 未核验';
+  const source = c.sources?.includes('netease') ? '网易云 · ' : '';
+  return source + c.confidence + '置信' + (c.support ? ' · ' + c.support + ' 个转写块支持' : '');
+}
+function suggestedTitle(c) {
+  const best = recognition.get(c?.matchKey)?.candidates?.[0];
+  return isAnnouncement(best) ? '' : best?.title || '';
+}
+function paintMatch(row) {
+  const c = row.clip, result = recognition.get(c.matchKey);
+  const best = result?.candidates?.[0], cell = row.querySelector('.match-name');
+  const warning = c.review || (c.split ? '连歌拆分建议 · 请试听' : c.duration >= 330 ? '长段 · 注意连歌或背景音乐' : '');
+  const label = !result ? '' : result.error ? '识别失败 · ' + result.error :
+    result.pending ? '识别中…' : best ? '建议 ' + best.title + ' · ' + matchLabel(best) :
+    result.reason || (result.transcript === '' ? '未识别到歌词' : '未匹配到歌名');
+  cell.textContent = [label, result?.notice, warning].filter(Boolean).join(' ｜ ');
+  cell.hidden = !cell.textContent;
+  cell.title = isAnnouncement(best) ? '仅供试听核对，点击识别结果可手动采用' :
+    best ? best.title + ' — ' + best.artist + '，加入时携带建议歌名，可修改' : label;
+}
+function publishMatch(key, result) {
+  recognition.set(key, result);
+  document.querySelectorAll('#tbl-cand tr.cand').forEach(row => {
+    if (row.clip.matchKey === key) paintMatch(row);
+  });
+}
+$('panel-songs').addEventListener('dragover', e => {
+  if (draggedCandidate) { e.preventDefault(); $('panel-songs').classList.add('receiving'); }
+});
+$('panel-songs').addEventListener('drop', e => {
+  if (!draggedCandidate) return;
+  e.preventDefault();
+  addCandidate(draggedCandidate).catch(reportError);
+});
 async function addCandidate(c) {
-  if (await appendSongRow('', c.start_str, c.end_str)) {
+  if (await appendSongRow(suggestedTitle(c), c.start_str, c.end_str)) {
     log(`已加入清单: ${c.start_str} ~ ${c.end_str}`);
   }
 }
 
 // ---------- 歌名识别 ----------
-async function recognizeSegment(start, end, startStr, endStr) {
+async function recognizeSegment(start, end, startStr, endStr, clip) {
   if (!currentVideo) { alert('请先填写视频路径'); return; }
   const video = currentVideo, revision = videoRevision;
   showRecognizeModal('识别中…', '正在转写歌词，请稍候');
-  const r = await apiRequest('/api/recognize', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({video, start, end}),
-  });
-  await pollTask(r.task_id,
-    result => { if (video === currentVideo && revision === videoRevision) renderRecognizeResult(result, startStr, endStr); },
-    err => { if (video === currentVideo && revision === videoRevision) {
-      $('recognize-head').textContent = '识别失败'; $('recognize-transcript').textContent = err;
-    } });
+  const publish = result => {
+    if (clip && video === currentVideo && revision === videoRevision) publishMatch(clip.matchKey, result);
+  };
+  const fail = error => {
+    if (video !== currentVideo || revision !== videoRevision) return;
+    publish({error});
+    $('recognize-head').textContent = '识别失败';
+    $('recognize-transcript').textContent = error;
+  };
+  publish({pending:true});
+  try {
+    const r = await apiRequest('/api/recognize', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({video, start, end, use_netease:$('use-netease').checked}),
+    });
+    await pollTask(r.task_id, result => {
+      publish(result);
+      if (video === currentVideo && revision === videoRevision) renderRecognizeResult(result, startStr, endStr);
+    }, fail, msg => {
+      if (msg && video === currentVideo && revision === videoRevision) $('recognize-transcript').textContent = msg;
+    });
+  } catch (error) { fail(error.message); }
 }
 
 async function transcribeSegment(start, end, startStr, endStr) {
@@ -613,24 +638,24 @@ async function transcribeSegment(start, end, startStr, endStr) {
   const video = currentVideo, revision = videoRevision;
   const key = `${startStr}-${endStr}`;
   setTranscriptTab(key, `${startStr} - ${endStr}`, '正在转写音频，请稍候');
-  const r = await apiRequest('/api/transcribe', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({video, start, end}),
-  });
-  await pollTask(r.task_id, result => {
+  const update = (text, segments) => {
     if (currentVideo === video && revision === videoRevision) {
-      setTranscriptTab(key, `${startStr} - ${endStr}`,
-        result.transcript || '（未识别出文本）', activeTranscriptKey === key);
+      setTranscriptTab(key, `${startStr} - ${endStr}`, text, activeTranscriptKey === key, segments);
     }
-  }, err => {
-    if (currentVideo === video && revision === videoRevision) {
-      setTranscriptTab(key, `${startStr} - ${endStr}`, `转文字失败：${err}`,
-        activeTranscriptKey === key);
-    }
-  });
+  };
+  try {
+    const r = await apiRequest('/api/transcribe', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({video, start, end}),
+    });
+    await pollTask(r.task_id,
+      result => update(result.transcript || '（未识别出文本）', result.segments),
+      err => update('转文字失败：' + err),
+      msg => { if (msg) update(msg); });
+  } catch (error) { update('转文字失败：' + error.message); }
 }
 
-function setTranscriptTab(key, label, text, activate = true) {
+function setTranscriptTab(key, label, text, activate = true, segments = []) {
   let item = transcriptTabs.get(key);
   if (!item) {
     const button = document.createElement('button');
@@ -642,6 +667,7 @@ function setTranscriptTab(key, label, text, activate = true) {
     transcriptTabs.set(key, item);
   }
   item.text = text;
+  item.segments = segments;
   if (activate) selectTranscriptTab(key);
 }
 
@@ -649,10 +675,20 @@ function selectTranscriptTab(key) {
   const item = transcriptTabs.get(key);
   if (!item) return;
   activeTranscriptKey = key;
+  window.fullTranscript?.show(false);
   transcriptTabs.forEach((tab, tabKey) =>
     tab.button.classList.toggle('active', tabKey === key));
   const content = $('transcript-content');
   content.textContent = item.text;
+  if (item.segments.length) {
+    content.textContent = '';
+    for (const segment of item.segments) {
+      const btn = document.createElement('button');
+      btn.textContent = fmtH(segment.start) + '–' + fmtH(segment.end);
+      btn.onclick = () => { window.waveEditor?.locate(segment.start); jumpTo(segment.start); };
+      content.append(btn, ' ' + (segment.text || '（未识别到文字）') + '\n');
+    }
+  }
   content.classList.toggle('empty', !item.text || item.text.startsWith('（'));
 }
 
@@ -666,8 +702,9 @@ function resetTranscriptTabs() {
 }
 
 $('btn-copy-transcript-panel').onclick = async () => {
-  const text = $('transcript-content').textContent;
-  if (!activeTranscriptKey || !text || text.startsWith('（')) return;
+  const full = window.fullTranscript?.copyText();
+  const text = full ?? transcriptTabs.get(activeTranscriptKey)?.text;
+  if (!text || (full == null && (!activeTranscriptKey || text.startsWith('（')))) return;
   try {
     await navigator.clipboard.writeText(text);
     $('btn-copy-transcript-panel').textContent = '已复制';
@@ -680,21 +717,52 @@ $('btn-copy-transcript-panel').onclick = async () => {
 async function recognizeAll() {
   if (!currentVideo) { alert('请先填写视频路径'); return; }
   const video = currentVideo, revision = videoRevision;
-  const c = await apiRequest(`/api/candidates?video=${encodeURIComponent(video)}`);
+  const review = $('review-mode').checked;
+  const c = await apiRequest(candidateUrl(video));
+  if (review !== $('review-mode').checked) return;
   if (video !== currentVideo || revision !== videoRevision) return;
   if (!c.exists || !c.candidates.length) {
     alert('候选清单为空，请先点击分析'); return;
   }
-  if (!confirm(`对 ${c.candidates.length} 个候选段逐段识别歌名？\n（长片段会抽取多个窗口转写，首次会下载模型，每段需数秒~数十秒）`)) return;
-  showRecognizeModal('全部识别中…', '正在逐段转写歌词，请稍候');
-  const r = await apiRequest('/api/recognize-all', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({video}),
-  });
-  await pollTask(r.task_id, result => {
-    if (video === currentVideo && revision === videoRevision) renderRecognizeAllResults(result);
-  });
+  c.candidates = c.candidates.filter(candidateMatchesFilters);
+  if (!c.candidates.length) return alert('当前没有可见候选，请调整筛选条件');
+  if (!confirm(`逐段识别当前显示的 ${c.candidates.length} 段？识别会使用本地人声转写，并向歌词检索服务发送查询词。`)) return;
+  const state = $('recognition-state'), total = c.candidates.length;
+  const active = () => video === currentVideo && revision === videoRevision;
+  const started = Date.now();
+  let completed = 0;
+  const fail = msg => { if (active()) state.textContent = '识别中断 ' + completed + '/' + total + ' · ' + msg; };
+  state.textContent = '正在启动 0/' + total;
+  $('recognition-review').hidden = true;
+  try {
+    const r = await apiRequest('/api/recognize-all', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({video, review, use_netease:$('use-netease').checked, indices:c.candidates.map(item => item.index)}),
+    });
+    await pollTask(r.task_id, result => {
+      if (!active()) return;
+      batchResults = result;
+      for (const res of result.results) publishMatch(matchKey(res), res);
+      const hints = result.results.filter(r => isAnnouncement(r.candidates?.[0])).length;
+      const found = result.results.filter(r => r.candidates?.length).length - hints;
+      const failed = result.results.filter(r => r.error).length;
+      state.textContent = '完成 ' + total + ' 段 · 匹配 ' + found +
+        (hints ? ' · 报幕待核 ' + hints : '') + ' · 未匹配 ' + (total-found-hints-failed) + ' · 失败 ' + failed;
+      $('recognition-review').hidden = false;
+    }, fail, (msg, partial) => {
+      if (!active()) return;
+      for (const res of partial.slice(completed)) publishMatch(matchKey(res), res);
+      completed = partial.length;
+      state.textContent = '已识别 ' + completed + '/' + total + ' · ' +
+        Math.floor((Date.now()-started)/1000) + ' 秒 · ' + (msg || '处理中…');
+    });
+  } catch (error) { fail(error.message); }
 }
+$('recognition-review').onclick = () => {
+  if (!batchResults) return;
+  showRecognizeModal('', '');
+  renderRecognizeAllResults(batchResults);
+};
 
 function showRecognizeModal(head, transcript) {
   $('recognize-head').textContent = head;
@@ -706,18 +774,18 @@ function showRecognizeModal(head, transcript) {
 $('btn-recognize-close').onclick = () => $('recognize-modal').style.display = 'none';
 
 function renderRecognizeResult(r, startStr, endStr) {
-  $('recognize-head').textContent = `识别结果（${startStr} ~ ${endStr}）`;
+  $('recognize-head').textContent = `识别结果（${startStr} ~ ${endStr}）` + (r.notice || '');
   $('recognize-transcript').textContent = '转写歌词: ' + (r.transcript || '（无歌词文本）');
   const list = $('recognize-list');
   list.innerHTML = '';
   if (!r.candidates || !r.candidates.length) {
-    list.innerHTML = '<div>未能匹配到歌名（可手动填写）</div>';
+    list.textContent = (r.reason || '未能匹配到歌名') + '，可手动填写';
     return;
   }
   r.candidates.forEach(c => {
     const div = document.createElement('div');
-    div.innerHTML = `<span>${esc(c.title)} — ${esc(c.artist)}</span>
-      <span class="size">${c.confidence} 置信 ${(c.sim * 100).toFixed(0)}%</span>`;
+    div.innerHTML = `<span>${esc(c.original_title || c.title)} — ${esc(c.artist)}</span>
+      <span class="size">${esc(matchLabel(c))}</span>`;
     div.onclick = () => {
       fillSongName(startStr, endStr, c.title).catch(reportError);
       $('recognize-modal').style.display = 'none';
@@ -734,19 +802,19 @@ function renderRecognizeAllResults(r) {
   list.innerHTML = '';
   (r.results || []).forEach(res => {
     const head = document.createElement('div');
-    head.style.cssText = 'color:#89b4fa; font-weight:bold; padding:8px 12px 2px; border-top:1px solid #313244;';
-    head.textContent = `${res.start_str} ~ ${res.end_str}`;
+    head.style.cssText = 'color:var(--accent); font-weight:bold; padding:8px 12px 2px; border-top:1px solid var(--line);';
+    head.textContent = `${res.start_str} ~ ${res.end_str}` + (res.notice ? ' · ' + res.notice : '');
     list.appendChild(head);
     if (!res.candidates || !res.candidates.length) {
       const div = document.createElement('div');
-      div.textContent = '（未匹配到歌名）';
+      div.textContent = res.error ? '失败：' + res.error : res.reason || '未匹配到歌名';
       list.appendChild(div);
       return;
     }
     res.candidates.slice(0, 2).forEach(c => {
       const div = document.createElement('div');
-      div.innerHTML = `<span>${esc(c.title)} — ${esc(c.artist)}</span>
-        <span class="size">${c.confidence} ${(c.sim * 100).toFixed(0)}%</span>`;
+      div.innerHTML = `<span>${esc(c.original_title || c.title)} — ${esc(c.artist)}</span>
+        <span class="size">${esc(matchLabel(c))}</span>`;
       div.onclick = () => {
         fillSongName(res.start_str, res.end_str, c.title).catch(reportError);
       };
@@ -779,15 +847,71 @@ async function loadSongs(video = currentVideo) {
   markSongsSaved();
 }
 
+function checkRange(start, end) {
+  if (start === null || end === null) return '请输入有效时间，秒最多保留一位小数';
+  if (start >= end) return '终点必须晚于起点';
+  const player = $('player');
+  if (player.dataset.src === '/api/stream?path=' + encodeURIComponent(currentVideo)
+      && Number.isFinite(player.duration)) {
+    const limit = end % 10 ? Math.ceil(player.duration * 10) : Math.ceil(player.duration) * 10;
+    if (start / 10 >= player.duration || end > limit) return '时间超出视频范围';
+  }
+  return '';
+}
+
 function songRow(no, s) {
   const tr = document.createElement('tr');
-  tr.innerHTML = `<td>${no}</td>
+  const boundary = (key, label, value) => `<td class="boundary">
+    <button class="take-time" title="点击填入播放位置，也可把波形指针拖到这里">${label}</button>
+    <button data-step="-1" aria-label="第 ${no} 段${label}减 0.1 秒" title="减 0.1 秒">−</button>
+    <input class="in-${key}" aria-label="第 ${no} 段${label}时间" value="${esc(value)}">
+    <button data-step="1" aria-label="第 ${no} 段${label}加 0.1 秒" title="加 0.1 秒">＋</button>
+  </td>`;
+  tr.innerHTML = `<td><input type="checkbox" class="export-check" aria-label="第 ${no} 段勾选导出" checked><span>${no}</span></td>
     <td><input class="in-name" aria-label="第 ${no} 段歌曲名" placeholder="填写歌曲名" value="${esc(s.name)}"></td>
-    <td><input class="in-start" aria-label="第 ${no} 段开始时间" value="${esc(s.start_str)}"></td>
-    <td><input class="in-end" aria-label="第 ${no} 段结束时间" value="${esc(s.end_str)}"></td>
-    <td><button class="del-row" aria-label="删除第 ${no} 段">删除</button></td>`;
-  // 删除后立即落盘并重排，否则刷新或下次添加时被删的行会回来
+    ${boundary('start', '起点', s.start_str)}
+    ${boundary('end', '终点', s.end_str)}
+    <td class="song-info"><span class="length"></span>
+      <button class="export-one" aria-label="第 ${no} 段单独导出">导出</button>
+      <button class="del-row" aria-label="删除第 ${no} 段">删除</button></td>`;
+  const start = tr.querySelector('.in-start'), end = tr.querySelector('.in-end');
+  const length = tr.querySelector('.length');
+  function refresh() {
+    const a = parseTicks(start.value), b = parseTicks(end.value);
+    const error = checkRange(a, b);
+    length.textContent = error || '时长 ' + formatTicks(b - a);
+    length.classList.toggle('invalid', !!error);
+  }
+  for (const input of [start, end]) {
+    input.oninput = refresh;
+    input.onchange = () => {
+      const ticks = parseTicks(input.value);
+      if (ticks !== null) input.value = formatTicks(ticks);
+      refresh();
+    };
+  }
+  tr.querySelectorAll('[data-step]').forEach(button => {
+    button.onclick = () => {
+      const input = button.parentElement.querySelector('input');
+      const ticks = parseTicks(input.value);
+      if (ticks === null) return refresh();
+      const next = ticks + Number(button.dataset.step);
+      const error = next < 0 ? '时间不能小于零' :
+        checkRange(input === start ? next : parseTicks(start.value), input === end ? next : parseTicks(end.value));
+      if (error) {
+        $('save-state').textContent = error;
+        return;
+      }
+      input.value = formatTicks(next);
+      markSongsDirty();
+      refresh();
+    };
+  });
+  refresh();
+  window.waveEditor?.bindSong(tr, start, end, refresh);
+  // 工作区保留原行供撤销，脚本不可用时仍可按原流程删除。
   tr.querySelector('.del-row').onclick = async () => {
+    if (window.waveEditor) return window.waveEditor.remove(tr);
     const video = currentVideo;
     tr.remove();
     markSongsDirty();
@@ -800,24 +924,39 @@ $('btn-add-row').onclick = () => {
   const tb = $('tbl-songs').querySelector('tbody');
   if (tb.querySelector('td[colspan]')) tb.innerHTML = '';
   tb.appendChild(songRow(tb.children.length + 1,
-      {name: '', start_str: '00:00:00', end_str: '00:00:00'}));
+      {name: '', start_str: '00:00:00.0', end_str: '00:00:00.0'}));
+  window.waveEditor?.added(tb.lastElementChild, false);
   markSongsDirty();
   tb.lastElementChild.querySelector('.in-name').focus();
 };
 
+function collectSongs() {
+  const songs = [];
+  for (const tr of document.querySelectorAll('#tbl-songs tbody tr')) {
+    if (tr.querySelector('td[colspan]')) continue;
+    const start = parseTicks(tr.querySelector('.in-start').value);
+    const end = parseTicks(tr.querySelector('.in-end').value);
+    const error = checkRange(start, end);
+    if (error) {
+      $('save-state').textContent = `第 ${songs.length + 1} 条：${error}`;
+      return false;
+    }
+    songs.push({
+      name: tr.querySelector('.in-name').value.trim(),
+      start_str: formatTicks(start),
+      end_str: formatTicks(end),
+    });
+  }
+  return songs;
+}
+
 async function saveSongs() {
+  window.waveEditor?.cancelGesture?.();
   const video = currentVideo, revision = songRevision, sessionRevision = videoRevision;
   if (!video) { log('请先选择视频后保存清单'); return false; }
   if (!songsLoaded) { log('清单尚未加载成功，请重新选择视频后重试'); return false; }
-  const songs = [];
-  document.querySelectorAll('#tbl-songs tbody tr').forEach(tr => {
-    if (tr.querySelector('td[colspan]')) return;
-    songs.push({
-      name: tr.querySelector('.in-name').value.trim(),
-      start_str: tr.querySelector('.in-start').value.trim(),
-      end_str: tr.querySelector('.in-end').value.trim(),
-    });
-  });
+  const songs = collectSongs();
+  if (!songs) return false;
   saveQueue = saveQueue.then(async () => {
     await apiRequest('/api/songs', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -839,56 +978,78 @@ $('btn-save-songs').onclick = saveSongs;
 
 // ---------- 分析 / 剪切 ----------
 $('btn-analyze').onclick = async () => {
-  const path = $('video-path').value.trim();
+  const path = sourcePath();
   if (!path) { alert('请先填写视频路径'); return; }
   if (!(await setVideo(path))) return;
   const video = currentVideo, revision = videoRevision;
   log('开始分析: ' + video);
   const r = await apiRequest('/api/analyze', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({video}),
+    body: JSON.stringify({video, review:$('review-mode').checked}),
   });
   await pollTask(r.task_id, () => {
     if (video === currentVideo && revision === videoRevision) return loadCandidates(video);
   });
 };
 
-$('btn-cut').onclick = async () => {
+async function runExport(options = {}) {
   if (!currentVideo) { alert('请先填写视频路径'); return; }
   const video = currentVideo, revision = videoRevision;
   if (!(await saveSongs())) {
-    alert('清单保存失败，已中止剪切。请检查清单内容（歌名/时间格式）或磁盘空间后重试。');
-    return;
+    throw Error('清单保存失败，已中止导出。请检查歌名和时间格式。');
   }
+  if (video !== currentVideo || revision !== videoRevision || songsDirty) throw Error('素材或清单已更改，请重试');
   log('开始剪切: ' + video);
   const r = await apiRequest('/api/cut', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({video}),
+    body: JSON.stringify({video, ...options}),
   });
+  window.exportUI?.started(options.export);
   await pollTask(r.task_id, result => {
-    if (video === currentVideo && revision === videoRevision) outDir = result.out_dir;
-    log(`剪切完成，输出 ${result.items.length} 段:`);
-    result.items.forEach(it => log(`  ${it.file}（${it.actual_str}）`));
+    if (video !== currentVideo || revision !== videoRevision) return;
+    outDir = result.out_dir;
+    window.exportUI?.report(result);
+    log(`剪切完成，输出 ${result.items.filter(it => !it.skipped && !it.error).length} 段`);
+    result.items.forEach(it => log(`  ${it.file}（${it.error || it.reason || it.actual_str}）`));
+  }, error => reportError(new Error(error)), text => {
+    if (video !== currentVideo || revision !== videoRevision) return;
+    const percent = text.match(/整体 (\d+)%$/);
+    if (percent) $('export-progress').value = Number(percent[1]);
   });
-};
+}
+$('btn-cut').onclick = () => window.exportUI ? window.exportUI.open() : runExport();
 
 $('btn-open-out').onclick = async () => {
   if (!outDir) { alert('还没有剪切输出'); return; }
-  await fetch(`/api/open?path=${encodeURIComponent(outDir)}`);
+  const result = await apiRequest(`/api/open?path=${encodeURIComponent(outDir)}`).catch(error => ({message:error.message}));
+  if (!result.ok) alert((result.message || '无法打开目录') + '\n' + outDir);
 };
 
 // ---------- 目录浏览 ----------
+let browseRequest = 0;
 async function browse(path) {
+  const request = ++browseRequest;
+  $('browse-path').value = path || '';
   const response = await fetch(`/api/browse?path=${encodeURIComponent(path || '')}`);
   const r = await response.json();
   if (!response.ok) {
-    $('browse-path').textContent = '无法打开路径';
-    $('browse-list').textContent = (r.detail || '读取目录失败') + '。请关闭后填写目录路径重试。';
+    if (request !== browseRequest) return;
+    $('browse-list').textContent = (r.detail || '读取目录失败') + '。可直接修改上方目录，或清空后点前往。';
     return;
   }
-  $('browse-path').textContent = r.path;
+  if (request !== browseRequest) return;
+  $('browse-path').value = r.path;
+  $('browse-filter').value = '';
+  $('browse-drives').replaceChildren();
+  for (const drive of ['项目目录', ...r.drives || []]) {
+    const button = document.createElement('button');
+    button.textContent = drive;
+    button.onclick = () => browse(drive === '项目目录' ? '' : drive);
+    $('browse-drives').appendChild(button);
+  }
   const list = $('browse-list');
   list.innerHTML = '';
+  list.scrollTop = 0;
   const mk = (icon, name, info, onClick) => {
     const div = document.createElement('div');
     div.innerHTML = `<span>${icon} ${esc(name)}</span><span class="size">${info || ''}</span>`;
@@ -911,12 +1072,21 @@ function fmtSize(n) {
   return (n / 1e3).toFixed(0) + ' KB';
 }
 function closeBrowse() { $('browse-modal').style.display = 'none'; }
+$('browse-filter').oninput = () => {
+  const query = $('browse-filter').value.trim().toLowerCase();
+  for (const entry of $('browse-list').children) {
+    const name = entry.firstElementChild.textContent.trim().toLowerCase();
+    entry.hidden = name !== '返回上级目录' && !name.includes(query);
+  }
+};
 $('btn-browse').onclick = () => {
   $('browse-modal').style.display = 'flex';
-  browse($('video-path').value || '');
+  browse(sourcePath());
   $('btn-browse-close').focus();
 };
 $('btn-browse-close').onclick = closeBrowse;
+$('browse-go').onclick = () => browse($('browse-path').value.trim());
+$('browse-path').onkeydown = e => { if (e.key === 'Enter') $('browse-go').click(); };
 
 // ---------- 拖入导入视频 ----------
 // dragenter/dragleave 会在子元素间来回触发，用计数防止高亮闪烁
@@ -937,73 +1107,61 @@ document.addEventListener('dragleave', e => {
 });
 document.addEventListener('drop', async e => {
   e.preventDefault();
+  _dragDepth = 0;
   document.body.classList.remove('dragging');
   const f = (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]);
   if (!f) return;
   if (!/\.(mp4|m4v|webm|flv|mkv|ts|mov|avi|wmv)$/i.test(f.name)) {
     alert(`不是视频文件: ${f.name}`); return;
   }
+  const revision = videoRequest;
   log(`正在定位导入的视频: ${f.name}`);
   // hint_dir：上次视频所在的目录（兼容 / 与 \ 路径分隔符）
   const m = currentVideo.match(/^.*[\\\/]/);
-  const r = await fetch('/api/locate-video', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({name: f.name, hint_dir: m ? m[0] : ''}),
-  });
-  if (!r.ok) { alert('未在常用目录找到该文件，请用「浏览」手动选择'); return; }
-  const {path} = await r.json();
   try {
-    if (await setVideo(path)) log(`已导入视频: ${path}`);
+    const r = await fetch('/api/locate-video', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({name:f.name, size:f.size, modified:f.lastModified, hint_dir:m?.[0] || ''})
+    });
+    if (revision !== videoRequest) return;
+    let path;
+    if (r.ok) ({path} = await r.json());
+    else {
+      if (r.status !== 404) throw Error('定位失败，请用浏览文件打开');
+      if (!confirm('浏览器隐藏了原路径。要在本机 work/imports 保存 ' + fmtSize(f.size) +
+          ' 的副本吗？取消后可从浏览文件直接打开原件。')) return $('btn-browse').click();
+      path = await copyDroppedVideo(f);
+    }
+    if (revision === videoRequest && await setVideo(path)) {
+      closeBrowse();
+      log('已导入视频: ' + f.name);
+    }
   } catch (error) { reportError(error); }
 });
 
+function copyDroppedVideo(file) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest(), progress = $('progress');
+    xhr.open('POST', '/api/import-video?name=' + encodeURIComponent(file.name));
+    xhr.setRequestHeader('X-AMC-Import', 'local');
+    xhr.responseType = 'json';
+    progress.style.display = 'block';
+    xhr.upload.onprogress = e => progress.textContent = '本机导入 ' + Math.floor(100*e.loaded/file.size) + '%';
+    xhr.onerror = xhr.onabort = () => reject(Error('导入中断'));
+    xhr.onload = () => {
+      if (xhr.status !== 200 || !xhr.response?.path) return reject(Error(xhr.response?.detail || '导入失败'));
+      progress.style.display = 'none';
+      resolve(xhr.response.path);
+    };
+    xhr.send(file);
+  });
+}
+
 // ---------- 播放器 ----------
 let playbackRate = 1;   // 记住倍速，切换视频后仍保持
-let playerHeight = 310;
-const playerResizer = $('player-resizer');
-let playerDrag = null;
-
-function resizePlayer(height) {
-  const available = Math.max(0, window.innerHeight - document.querySelector('header').getBoundingClientRect().height);
-  const max = Math.max(0, available - Math.min(120, available / 3));
-  const min = Math.min(window.innerWidth <= 700 ? 300 : 180, max);
-  playerHeight = Math.round(Math.min(max, Math.max(min, height)));
-  $('video-wrap').style.height = `${playerHeight}px`;
-  playerResizer.setAttribute('aria-valuemin', Math.round(min));
-  playerResizer.setAttribute('aria-valuemax', Math.round(max));
-  playerResizer.setAttribute('aria-valuenow', playerHeight);
-}
-
-playerResizer.addEventListener('pointerdown', event => {
-  if (event.button !== 0) return;
-  event.preventDefault();
-  playerDrag = { y: event.clientY, height: playerHeight, id: event.pointerId };
-  playerResizer.setPointerCapture(event.pointerId);
-});
-playerResizer.addEventListener('pointermove', event => {
-  if (!playerDrag || event.pointerId !== playerDrag.id) return;
-  resizePlayer(playerDrag.height + playerDrag.y - event.clientY);
-});
-function stopPlayerResize(event) {
-  if (!playerDrag || event.pointerId !== playerDrag.id) return;
-  playerDrag = null;
-  if (playerResizer.hasPointerCapture(event.pointerId)) playerResizer.releasePointerCapture(event.pointerId);
-}
-playerResizer.addEventListener('pointerup', stopPlayerResize);
-playerResizer.addEventListener('pointercancel', stopPlayerResize);
-playerResizer.addEventListener('lostpointercapture', stopPlayerResize);
-playerResizer.addEventListener('keydown', event => {
-  if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
-  event.preventDefault();
-  resizePlayer(playerHeight + (event.key === 'ArrowUp' ? 20 : -20));
-});
-window.addEventListener('resize', () => resizePlayer(playerHeight));
-
 function initPlayer() {
-  const show = $('chk-player').checked;
-  $('video-wrap').style.display = show && currentVideo ? 'block' : 'none';
-  if (!show || !currentVideo) return;
-  resizePlayer(playerHeight);
+  $('video-empty').hidden = !!currentVideo;
+  if (!currentVideo || !$('chk-player').checked) return;
   const p = $('player');
   const src = `/api/stream?path=${encodeURIComponent(currentVideo)}`;
   // 只在视频变化时重设 src：重复赋值会触发重新缓冲，每次跳转都要等
@@ -1013,18 +1171,32 @@ function initPlayer() {
   }
   p.playbackRate = playbackRate;
 }
-$('chk-player').onchange = initPlayer;
+$('toggle-play').onclick = () => {
+  const p = $('player');
+  if (!p.paused) return p.pause();
+  if (!$('chk-player').checked || !currentVideo) return reportError(new Error('请先选择视频并打开视频预览'));
+  p.play().catch(reportError);
+};
+$('player').addEventListener('play', () => $('toggle-play').textContent = '暂停');
+$('player').addEventListener('pause', () => $('toggle-play').textContent = '播放');
 
 // 播放位置微调（用于精确对齐歌曲起止）
 function nudge(delta) {
   const p = $('player');
   if (!isFinite(p.duration)) return;
-  p.currentTime = Math.min(p.duration, Math.max(0, p.currentTime + delta));
+  if (Math.abs(delta) === 0.1) {
+    p.pause();
+    const ticks = Math.round(p.currentTime * 10) + Math.sign(delta);
+    p.currentTime = Math.min(p.duration, Math.max(0, ticks / 10));
+  } else {
+    p.currentTime = Math.min(p.duration, Math.max(0, p.currentTime + delta));
+  }
 }
 
 // 倍速切换，并高亮当前档位
 function setRate(rate) {
   playbackRate = rate;
+  $('wave-speed').value = String(rate);
   $('player').playbackRate = rate;
   document.querySelectorAll('#player-ctrl [data-rate]').forEach(b =>
     b.classList.toggle('active', parseFloat(b.dataset.rate) === rate));
@@ -1039,6 +1211,7 @@ document.querySelectorAll('#player-ctrl [data-rate]').forEach(btn => {
 
 function updateTime() {
   const p = $('player');
+  $('wave-clock').textContent = fmtH(p.currentTime || 0);
   $('player-time').textContent =
     `${fmtH(p.currentTime || 0)} / ${fmtH(isFinite(p.duration) ? p.duration : 0)}`;
 }
@@ -1077,6 +1250,8 @@ function jumpTo(sec) {
     }
   };
 });
+window.fullTranscript?.init();
+window.waveEditor?.init();
 if (currentVideo) setVideo(currentVideo, true).catch(reportError);
 else {
   loadCandidates().catch(reportError);
@@ -1084,5 +1259,7 @@ else {
   initPlayer();
 }
 </script>
+<script src="/static/workspace.js"></script>
+<script src="/static/export.js"></script>
 </body>
 </html>

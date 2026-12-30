@@ -6,6 +6,8 @@
 API 一览:
   GET  /api/browse?path=xxx       浏览目录（选视频）
   POST /api/analyze               启动检测任务（后台线程 + 轮询进度）
+  POST /api/waveform/prepare      后台准备原始音轨峰值，复用相同素材任务
+  GET  /api/waveform              按视区和显示宽度读取波形
   GET  /api/task/{id}             查询任务状态
   GET  /api/candidates?video=xxx  读取指定视频的候选清单
   POST /api/candidates/add        把候选段加入最终清单（请求体含 video）
@@ -14,6 +16,7 @@ API 一览:
   POST /api/recognize             识别单个时间段的歌名（后台线程）
   POST /api/recognize-all         依次识别全部候选段歌名（后台线程）
   POST /api/cut                   按最终清单剪切（后台线程）
+  POST /api/cut/preview           校验输出选项并生成命令预览
   GET  /api/stream?path=xxx       视频流（支持 Range，供播放器跳转）
   GET  /api/open?path=xxx         在资源管理器中打开路径
 """
@@ -22,30 +25,37 @@ import hashlib
 import math
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 import threading
 import time
 import uuid
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from amc.cut import cut as do_cut
+from amc import waveform
+from amc.transcript import LANGUAGES, Transcript
+from amc.cut import cut as do_cut, export_plan
+from amc.export import command, profile
 from amc.cut import parse_songlist, sanitize_filename, validate_cut_parameters, video_duration
 from amc.detect import (
     MERGE_GAP,
     WIN_FRAC_MIN,
     WIN_SEC,
     WIN_THRESH,
+    audio_cache_path,
     detect,
     validate_detection_parameters,
 )
 from amc.recognize import recognize_segment, transcribe_segment
-from amc.timefmt import format_time, parse_time
+from amc.timefmt import end_in_range, format_time, parse_time, segment_duration
 
 ROOT = Path(__file__).resolve().parent
-VIDEO_EXTS = {".mp4", ".flv", ".mkv", ".ts", ".mov", ".avi", ".wmv", ".m4v"}
+VIDEO_EXTS = {".mp4", ".flv", ".mkv", ".ts", ".mov", ".avi", ".wmv", ".m4v", ".webm"}
 PLAYABLE_EXTS = {".mp4", ".m4v", ".webm"}  # 浏览器内嵌播放支持的容器
 
 app = FastAPI(title="AutoMusicCut")
@@ -173,8 +183,13 @@ def _current_session_paths(video=""):
     return _session_paths(video)
 
 
-def _current_candidates_path(video=""):
+def _current_candidates_path(video="", review=False, writing=False):
     sess = _current_session_paths(video)
+    if sess and review:
+        audio = audio_cache_path(sess["temp"], video)
+        path = audio.with_name(audio.stem + "-review-v2.txt")
+        if writing or path.is_file():
+            return path
     return sess["candidates"] if sess else ROOT / "candidates.txt"
 
 
@@ -212,8 +227,7 @@ def _validate_segment(start, end, duration):
         valid = False
     if not valid:
         raise HTTPException(400, "时间段非法：需要 0 <= 开始 < 结束，且时间必须为有限数值")
-    # 清单时间以整秒表示，允许视频尾部四舍五入产生的不足一秒误差。
-    if start >= duration or end > math.ceil(duration):
+    if start >= duration or not end_in_range(end, duration):
         raise HTTPException(400, f"时间段超出视频时长 {format_time(duration)}")
 
 
@@ -255,24 +269,44 @@ def _song_blocks(items, duration, default_names=False):
 
 @app.get("/api/browse")
 def browse(path: str = Query(default="")):
-    p = Path(path) if path else ROOT
+    try:
+        p = Path(path.strip().strip('"')).resolve() if path else ROOT
+    except (OSError, ValueError, RuntimeError):
+        raise HTTPException(400, "目录路径无效")
+    if p.is_file() or (not p.exists() and p.suffix.lower() in VIDEO_EXTS):
+        p = p.parent
     if not p.exists():
         raise HTTPException(404, f"路径不存在: {p}")
     if not p.is_dir():
         raise HTTPException(400, f"不是目录: {p}")
     try:
         entries = []
-        for child in sorted(p.iterdir(), key=lambda c: (not c.is_dir(), c.name.lower())):
+        for child in p.iterdir():
+            try:
+                directory = child.is_dir()
+                if not directory and (child.suffix.lower() not in VIDEO_EXTS or not child.is_file()):
+                    continue
+                size = None if directory else child.stat().st_size
+            except OSError:
+                continue
             entries.append({
                 "name": child.name,
                 "path": str(child),
-                "is_dir": child.is_dir(),
-                "is_video": child.is_file() and child.suffix.lower() in VIDEO_EXTS,
-                "size": child.stat().st_size if child.is_file() else None,
+                "is_dir": directory,
+                "is_video": not directory,
+                "size": size,
             })
     except PermissionError:
         raise HTTPException(403, "无权限访问该目录")
-    return {"path": str(p), "parent": str(p.parent) if p.parent != p else None,
+    except OSError:
+        raise HTTPException(400, "目录不可用，请检查磁盘或输入其他目录")
+    entries.sort(key=lambda item: (not item["is_dir"], item["name"].casefold()))
+    drives = []
+    if os.name == "nt":
+        import ctypes
+        mask = ctypes.windll.kernel32.GetLogicalDrives()
+        drives = [f"{chr(65 + i)}:/" for i in range(26) if mask & (1 << i)]
+    return {"path": str(p), "drives": drives, "parent": str(p.parent) if p.parent != p else None,
             "entries": entries}
 
 
@@ -284,7 +318,59 @@ def get_task(task_id: str):
         t = TASKS.get(task_id)
         if t is None:
             raise HTTPException(404, "任务不存在")
-        return {k: t[k] for k in ("status", "messages", "result", "error")}
+        data = {k: t[k] for k in ("status", "messages", "result", "error")}
+        if "partial" in t:
+            data["partial"] = list(t["partial"])
+        return data
+
+
+# 每个页面只等待最近一次选定的素材。相同素材共用任务，限制 CPU 并发。
+_WAVE_LOCK = threading.Lock()
+_WAVE_SLOT = threading.Semaphore(1)
+_WAVE_JOBS = {}
+
+
+@app.post("/api/waveform/prepare")
+def api_waveform_prepare(payload: dict):
+    video = _require_video(payload.get("video"))
+    work = _session_paths(video)["temp"]
+    key = waveform.audio_cache_path(work, video)
+    client = payload.get("client")
+    if client is not None and (not isinstance(client, str) or not 1 <= len(client) <= 80):
+        raise HTTPException(400, "页面标识无效")
+    with _WAVE_LOCK:
+        if client:
+            for other, (_, users) in _WAVE_JOBS.items():
+                if other != key:
+                    users.discard(client)
+        if key in _WAVE_JOBS:
+            tid, users = _WAVE_JOBS[key]
+            users.add(client)
+            return {"task_id": tid}
+        tid, users = _new_task(), {client}
+        _WAVE_JOBS[key] = (tid, users)
+
+    def run():
+        try:
+            with _WAVE_SLOT:
+                if not users:
+                    raise InterruptedError("已切换素材")
+                return waveform.prepare(work, video, _task_progress(tid), lambda: bool(users))
+        finally:
+            with _WAVE_LOCK:
+                _WAVE_JOBS.pop(key, None)
+
+    _run_task(tid, run)
+    return {"task_id": tid}
+
+
+@app.get("/api/waveform")
+def api_waveform(video: str, start: float, end: float, width: int):
+    video = _require_video(video)
+    try:
+        return waveform.read_range(_session_paths(video)["temp"], video, start, end, width)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, str(exc))
 
 
 # ---- 分析 ----
@@ -302,6 +388,7 @@ def api_analyze(payload: dict):
     if payload.get("device", "cpu") not in ("cpu", "cuda"):
         raise HTTPException(400, "device 必须是 cpu 或 cuda")
     sess = _session_paths(video)
+    candidate_file = _current_candidates_path(video, payload.get("review") is True, writing=True)
     task_id = _new_task()
     log = _task_progress(task_id)
 
@@ -309,16 +396,17 @@ def api_analyze(payload: dict):
         detect(
             video=video,
             work_dir=str(sess["temp"]),
-            candidates_path=str(sess["candidates"]),
+            candidates_path=str(candidate_file),
             device=payload.get("device", "cpu"),
             min_duration=payload.get("min_duration", 15.0),
             win_sec=payload.get("win_sec", WIN_SEC),
             win_thresh=payload.get("win_thresh", WIN_THRESH),
             merge_gap=payload.get("merge_gap", MERGE_GAP),
             win_frac_min=payload.get("win_frac_min", WIN_FRAC_MIN),
+            review=payload.get("review") is True,
             progress_cb=log,
         )
-        return {"candidates_path": str(sess["candidates"])}
+        return {"candidates_path": str(candidate_file)}
 
     _run_task(task_id, run)
     return {"task_id": task_id}
@@ -327,8 +415,8 @@ def api_analyze(payload: dict):
 # ---- 候选清单 ----
 
 CAND_RE = re.compile(
-    r"^\s*(\d+)\s*\|\s*([\d:]+)\s*\|\s*([\d:]+)\s*\|"
-    r"\s*[\d:]+\s*\|\s*(\S+)\s*\|\s*([\d.]+)")
+    r"^\s*(\d+)\s*\|\s*([\d:]+(?:\.\d)?)\s*\|\s*([\d:]+(?:\.\d)?)\s*\|"
+    r"\s*[\d:]+(?:\.\d)?\s*\|\s*(\S+)\s*\|\s*([\d.]+)")
 
 
 def _parse_candidates_file(path):
@@ -343,24 +431,28 @@ def _parse_candidates_file(path):
     for line in path.read_text(encoding="utf-8").splitlines():
         m = CAND_RE.match(line)
         if m:
+            notes = line[m.end():].strip().split("|")
             s, e = parse_time(m.group(2)), parse_time(m.group(3))
             cands.append({
                 "index": int(m.group(1)),
                 "start": s, "start_str": format_time(s),
                 "end": e, "end_str": format_time(e),
-                "duration": e - s,
+                "duration": segment_duration(s, e),
                 "confidence": m.group(4),
                 "score": float(m.group(5)),
+                "review": notes[1].strip() if len(notes) > 1 else "",
+                "split": len(notes) > 2 and notes[2].strip() == "拆分建议",
             })
     return cands
 
 
 @app.get("/api/candidates")
-def api_candidates(video: str = Query(...)):
+def api_candidates(video: str = Query(...), review: bool = False):
     video = _require_video(video)
-    path = _current_candidates_path(video)
+    path = _current_candidates_path(video, review)
     try:
-        return {"exists": path.exists(), "candidates": _parse_candidates_file(path)}
+        return {"exists": path.exists(), "candidates": _parse_candidates_file(path),
+                "reviewed": path.name.endswith("-review-v2.txt")}
     except ValueError as e:
         raise HTTPException(400, f"候选清单格式错误: {e}")
 
@@ -397,7 +489,7 @@ def _load_songs(video=""):
     if not songs_path.exists():
         return []
     return [{"name": n, "start": s, "start_str": format_time(s),
-             "end": e, "end_str": format_time(e), "duration": e - s}
+             "end": e, "end_str": format_time(e), "duration": segment_duration(s, e)}
             for n, s, e in parse_songlist(songs_path, allow_empty=True)]
 
 
@@ -434,7 +526,51 @@ def api_recognize(payload: dict):
     def run():
         log(f"正在识别 {payload.get('name', '')} ({format_time(start)} ~ {format_time(end)})...")
         return recognize_segment(video, start, end, lang=lang,
+                                 use_netease=payload.get("use_netease") is True,
                                  work_dir=str(sess["temp"]), progress_cb=log)
+
+    _run_task(task_id, run)
+    return {"task_id": task_id}
+
+
+_transcript_lock = threading.Lock()
+_transcript_jobs = {}
+
+
+def _transcript(video, lang):
+    video = _require_video(video)
+    if lang not in LANGUAGES:
+        raise HTTPException(400, "不支持的转写语言")
+    return Transcript(_session_paths(video)["temp"], video, lang)
+
+
+@app.get("/api/transcript")
+def read_transcript(video: str, lang: str = "auto", offset: int = 0, key: str = ""):
+    item = _transcript(video, lang)
+    with _transcript_lock:
+        task_id = _transcript_jobs.get(item.folder)
+    return dict(item.snapshot(offset if key == item.folder.name else 0), task_id=task_id)
+
+
+@app.post("/api/transcript")
+def start_transcript(payload: dict):
+    item = _transcript(payload.get("video"), payload.get("lang", "auto"))
+    with _transcript_lock:
+        if item.folder in _transcript_jobs:
+            return {"task_id": _transcript_jobs[item.folder]}
+        if item.snapshot()["complete"]:
+            return {"task_id": None}
+        if _transcript_jobs:
+            raise HTTPException(409, "已有原声转写任务，请等待完成")
+        task_id = _new_task()
+        _transcript_jobs[item.folder] = task_id
+
+    def run():
+        try:
+            item.run(_task_progress(task_id))
+        finally:
+            with _transcript_lock:
+                _transcript_jobs.pop(item.folder, None)
 
     _run_task(task_id, run)
     return {"task_id": task_id}
@@ -452,9 +588,10 @@ def api_transcribe(payload: dict):
 
     def run():
         log(f"正在转写 {format_time(start)} ~ {format_time(end)}...")
-        texts = transcribe_segment(video, start, end, lang=lang,
+        segments = []
+        texts = transcribe_segment(video, start, end, lang=lang, segments=segments,
                                    work_dir=str(sess["temp"]), progress_cb=log)
-        return {"transcript": "\n\n".join(texts), "window_count": len(texts)}
+        return {"transcript": "\n\n".join(texts), "window_count": len(segments), "segments": segments}
 
     _run_task(task_id, run)
     return {"task_id": task_id}
@@ -468,7 +605,13 @@ def api_recognize_all(payload: dict):
     """
     video = _require_video(payload.get("video"))
     try:
-        cands = _load_candidates_payload(video)
+        cands = _load_candidates_payload(video, payload.get("review") is True)
+        if payload.get("indices") is not None:
+            indices = payload["indices"]
+            if not isinstance(indices, list) or not all(type(i) is int for i in indices):
+                raise HTTPException(400, "候选编号无效")
+            selected = set(indices)
+            cands = [c for c in cands if c["index"] in selected]
     except ValueError as e:
         raise HTTPException(400, f"候选清单格式错误: {e}")
     if not cands:
@@ -486,20 +629,30 @@ def api_recognize_all(payload: dict):
         for i, c in enumerate(cands, 1):
             log(f"[{i}/{len(cands)}] 识别 {c['start_str']} ~ {c['end_str']}...")
             start, end = c["start"], c["end"]
-            res = recognize_segment(video, start, end, lang=lang,
-                                    work_dir=str(sess["temp"]), progress_cb=log)
+            try:
+                res = recognize_segment(video, start, end, lang=lang,
+                                        use_netease=payload.get("use_netease") is True,
+                                        work_dir=str(sess["temp"]), progress_cb=log)
+            except Exception as exc:
+                log(f"第 {i} 段失败：{exc}")
+                res = {"error": str(exc), "candidates": []}
             results.append({"index": c["index"], "start": start,
                             "start_str": c["start_str"], "end": end,
                             "end_str": c["end_str"], **res})
+            with TASKS_LOCK:
+                TASKS[task_id].setdefault("partial", []).append({
+                    key: results[-1][key] for key in
+                    ("index", "start", "end", "candidates", "error", "reason", "notice") if key in results[-1]
+                })
         return {"results": results}
 
     _run_task(task_id, run)
     return {"task_id": task_id}
 
 
-def _load_candidates_payload(video_arg=""):
+def _load_candidates_payload(video_arg="", review=False):
     """从 candidates.txt 读取候选段（供识别复用，只取定位所需字段）。"""
-    path = _current_candidates_path(video_arg)
+    path = _current_candidates_path(video_arg, review)
     return [{"index": c["index"], "start": c["start"], "end": c["end"],
              "start_str": c["start_str"], "end_str": c["end_str"]}
             for c in _parse_candidates_file(path)]
@@ -507,10 +660,9 @@ def _load_candidates_payload(video_arg=""):
 
 # ---- 剪切 ----
 
-@app.post("/api/cut")
-def api_cut(payload: dict):
+def _cut_request(payload, preview=False):
     video = _require_video(payload.get("video"))
-    pad = payload.get("pad", 1.5)
+    pad = payload.get("pad", 0.0)
     min_duration = payload.get("min_duration", 0.0)
     try:
         validate_cut_parameters(pad, min_duration)
@@ -521,26 +673,58 @@ def api_cut(payload: dict):
     if payload.get("out_dir") is not None and not isinstance(payload["out_dir"], str):
         raise HTTPException(400, "out_dir 必须是目录路径文本")
     sess = _session_paths(video)
-    if not sess["songs"].exists():
+    if not preview and not sess["songs"].exists():
         raise HTTPException(400, "songs.txt 不存在，请先保存最终清单")
+    duration = _checked_video_duration(video)
+    out_dir = payload.get("out_dir") or str(sess["result"])
+    if not out_dir.strip() or "\0" in out_dir or "://" in out_dir:
+        raise HTTPException(400, "请输入本地输出目录")
     try:
-        songs = _load_songs(video)
-    except ValueError as e:
-        raise HTTPException(400, f"清单格式错误: {e}")
-    if not songs:
-        raise HTTPException(400, "清单为空，请先添加歌曲")
-    _song_blocks(songs, _checked_video_duration(video))
+        if Path(out_dir).exists() and not Path(out_dir).is_dir():
+            raise ValueError("输出路径不是目录")
+        songs = payload["songs"] if preview and "songs" in payload else _load_songs(video)
+        blocks = _song_blocks(songs, duration)
+        if not blocks:
+            raise ValueError("清单为空，请先添加歌曲")
+        if not preview and "songs" in payload and blocks != _song_blocks(payload["songs"], duration):
+            raise HTTPException(409, "清单内容已变化，请重新打开导出设置")
+        snapshot = tuple((r["name"].strip(), parse_time(r["start_str"]), parse_time(r["end_str"])) for r in songs)
+        spec = profile(payload.get("export"))
+        plan = export_plan(video, snapshot, out_dir, duration, spec, pad, min_duration,
+                           payload.get("selected_indices"))
+    except (ValueError, OSError, OverflowError) as exc:
+        raise HTTPException(400, str(exc))
+    options = dict(video=video, songlist_path=sess["songs"], out_dir=out_dir, pad=pad,
+                   min_duration=min_duration, overwrite=payload.get("overwrite", False),
+                   export=payload.get("export"), snapshot=snapshot, selected_indices=payload.get("selected_indices"))
+    return options, spec, plan
+
+
+@app.post("/api/cut/preview")
+def api_cut_preview(payload: dict):
+    options, spec, plan = _cut_request(payload, preview=True)
+    return {"items": [{
+        "file": row["out"].name, "path": str(row["out"]),
+        "skip": row["filtered"] or (row["out"].exists() and not options["overwrite"]),
+        "command": subprocess.list2cmdline(command(
+            options["video"], row["out"].parent / ".amc-TEMP" / row["out"].name, *row["cut"], spec))
+    } for row in plan]}
+
+
+_EXPORT_SLOT = threading.Lock()
+
+
+@app.post("/api/cut")
+def api_cut(payload: dict):
+    options, _, _ = _cut_request(payload)
     task_id = _new_task()
     log = _task_progress(task_id)
 
     def run():
-        out_dir = payload.get("out_dir") or str(sess["result"])
-        report = do_cut(video=video, songlist_path=sess["songs"],
-                        out_dir=out_dir, pad=pad, min_duration=min_duration,
-                        overwrite=bool(payload.get("overwrite", False)),
-                        progress_cb=log)
+        with _EXPORT_SLOT:
+            report = do_cut(**options, progress_cb=log)
         return {
-            "out_dir": out_dir,
+            "out_dir": options["out_dir"],
             "items": [{
                 "name": r["name"],
                 "file": r["out"].name,
@@ -548,6 +732,10 @@ def api_cut(payload: dict):
                 "actual": r["actual"],
                 "actual_str": format_time(r["actual"]) if r["actual"] is not None else "",
                 "skipped": r.get("skipped", False),
+                "error": r.get("error"),
+                "reason": r.get("reason"),
+                "requested_str": format_time(segment_duration(*r["requested"])),
+                "target_str": format_time(r["cut"][1] - r["cut"][0]),
             } for r in report],
         }
 
@@ -572,12 +760,14 @@ def api_select_video(payload: dict):
 def api_locate_video(payload: dict):
     """浏览器拖入文件时只能拿到文件名，此接口在常用目录里定位绝对路径。
 
-    搜索顺序：用户提示目录（hint）→ 上次视频所在目录 → 项目根目录。
-    同名文件可能有多处，取第一个命中；找不到返回 404。
+    只检查提示目录、当前素材目录、下载目录、上次目录及项目目录。
+    拖入时同时校验大小与修改时间，找不到时由浏览器提供本机副本。
     """
-    name = (payload.get("name") or "").strip()
-    if not name:
+    name = payload.get("name")
+    if not isinstance(name, str) or not name or Path(name).name != name:
         raise HTTPException(400, "缺少文件名")
+    if any(k in payload and type(payload[k]) is not int for k in ("size","modified")):
+        raise HTTPException(400, "文件信息无效")
     if not name.lower().endswith(tuple(VIDEO_EXTS)):  # 不是视频文件
         raise HTTPException(400, f"不是视频文件: {name}")
 
@@ -585,6 +775,9 @@ def api_locate_video(payload: dict):
     hint = (payload.get("hint_dir") or "").strip()
     if hint:
         candidates.append(Path(hint))
+    if CURRENT_VIDEO_REQ:
+        candidates.append(Path(CURRENT_VIDEO_REQ).parent)
+    candidates.append(Path.home() / "Downloads")
     last_video = ROOT / "work" / "last_video.txt"
     if last_video.exists():
         prev = Path(last_video.read_text(encoding="utf-8").strip())
@@ -594,14 +787,52 @@ def api_locate_video(payload: dict):
 
     for base in candidates:
         try:
-            hit = next(p for p in base.iterdir() if p.is_file() and p.name == name)
-        except (StopIteration, PermissionError, FileNotFoundError):
+            hit = base / name
+            if not hit.is_file():
+                continue
+            stat = hit.stat()
+            if payload.get("size", stat.st_size) != stat.st_size:
+                continue
+            if abs(payload.get("modified", stat.st_mtime_ns // 1000000) - stat.st_mtime_ns // 1000000) > 1:
+                continue
+        except OSError:
             continue
         hit = hit.resolve()  # 一律返回绝对路径，避免 cwd 变化导致前端路径失效
         (ROOT / "work").mkdir(parents=True, exist_ok=True)
         last_video.write_text(str(hit), encoding="utf-8")
         return {"path": str(hit)}
     raise HTTPException(404, f"在常用目录中未找到 {name!r}，请在浏览中手动选择")
+
+
+@app.post("/api/import-video")
+async def import_video(request: Request, name: str):
+    """浏览器不提供绝对路径时将文件流写入独立目录，不覆盖原素材。"""
+    if request.headers.get("x-amc-import") != "local":
+        raise HTTPException(403, "仅支持本地工作区导入")
+    if (Path(name).name != name or Path(name).suffix.lower() not in VIDEO_EXTS
+            or re.search(r'[<>:"/\\|?*\x00-\x1f]', name) or Path(name).is_reserved()):
+        raise HTTPException(400, "无效视频文件名")
+    size = request.headers.get("content-length", "")
+    if not size.isdecimal() or not int(size):
+        raise HTTPException(400, "文件大小无效")
+    folder = ROOT / "work" / "imports"
+    folder.mkdir(parents=True, exist_ok=True)
+    if int(size) + 512 * 1024**2 > shutil.disk_usage(folder).free:
+        raise HTTPException(507, "磁盘空间不足，请用浏览文件直接打开原件")
+    try:
+        with tempfile.TemporaryDirectory(dir=folder) as tmp:
+            draft = Path(tmp) / "import.part"
+            with draft.open("xb") as out:
+                async for block in request.stream():
+                    out.write(block)
+            if draft.stat().st_size != int(size):
+                raise HTTPException(400, "文件导入不完整")
+            target = folder / uuid.uuid4().hex / name
+            target.parent.mkdir()
+            draft.rename(target)
+            return {"path": str(target)}
+    except OSError as exc:
+        raise HTTPException(400, "无法保存本地副本，请通过浏览文件打开原件") from exc
 
 
 # ---- 视频流与本地打开 ----
