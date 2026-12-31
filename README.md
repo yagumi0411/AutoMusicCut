@@ -26,6 +26,16 @@ AutoMusicCut 是一款在本机浏览器中使用的歌切工具。你可以让 
 
 ## 快速开始
 
+### Windows x64 轻量便携版
+
+在 [Releases](https://github.com/yagumi0411/AutoMusicCut/releases) 选择带有 `AutoMusicCut-v…-Windows-x64.zip` 的应用版本。将整个文件夹解压到可写目录，双击 **启动歌切工具.bat**。启动包自带 Python 和演唱检测模型，首次启动需联网下载 CPU 依赖、SoundFile 和 FFmpeg，合计约 261 MiB。预留至少 3 GiB 空间，素材、缓存和导出另计。
+
+首次全文转写会提示下载 SenseVoiceSmall，歌名识别和候选转写另需人声分离模型。取消下载后仍可手动剪切。关闭网页不会退出服务，先运行 **停止服务.bat**，再使用 **检查更新.bat** 或 **环境修复.bat**。更新时保留工作目录和模型。
+
+网络不便时可将对应版本的 CPU 依赖 ZIP、SoundFile 原始 wheel 和 FFmpeg ZIP放到 `packages/`，名称和校验值见 `app/version.json`。详见 [离线安装与发布说明](docs/portable-release.md)。
+
+### 源码运行
+
 支持 Windows、Linux 和 macOS。请先安装 **Python 3.10+** 和 [FFmpeg](https://ffmpeg.org/download.html)，确保终端能运行 `ffmpeg` 和 `ffprobe`。
 
 ### 1. 获取项目
@@ -78,8 +88,8 @@ python -m venv .venv
 
 | 功能 | 所需模型 | 下载大小 |
 | :--- | :--- | ---: |
-| 演唱检测 | FireRedVAD AED | 约 9 MB |
-| 原声全文转写 | SenseVoiceSmall | 约 230 MB |
+| 演唱检测 | FireRedVAD AED | 约 2.3 MiB |
+| 原声全文转写 | SenseVoiceSmall | 约 894 MiB，完整仓库缓存可能略大 |
 | 歌名识别与候选段转写 | SenseVoiceSmall + HTDemucs | 在转写模型基础上另需约 80 MiB |
 
 > [!TIP]
