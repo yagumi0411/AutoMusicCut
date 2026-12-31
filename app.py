@@ -9,6 +9,7 @@ API 一览:
   POST /api/waveform/prepare      后台准备原始音轨峰值，复用相同素材任务
   GET  /api/waveform              按视区和显示宽度读取波形
   GET  /api/task/{id}             查询任务状态
+  POST /api/task/{id}/control     暂停、继续或取消批量识别
   GET  /api/candidates?video=xxx  读取指定视频的候选清单
   POST /api/candidates/add        把候选段加入最终清单（请求体含 video）
   GET  /api/songs?video=xxx       读取指定视频的最终清单
@@ -37,7 +38,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from amc import waveform
+from amc import batch as batch_store, waveform
 from amc.transcript import LANGUAGES, Transcript
 from amc.cut import cut as do_cut, export_plan
 from amc.export import command, profile
@@ -64,50 +65,85 @@ app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 # ---- 任务表: task_id -> {status, message, result, error} ----
 TASKS = {}
 TASKS_LOCK = threading.Lock()
+_BATCH_CHANGED = threading.Condition(TASKS_LOCK)
+_stopping = False
 TASK_TTL_SEC = 3600        # 已完成任务保留时长
 TASK_KEEP_MAX = 50         # 已完成任务最多保留条数
 _MAX_MESSAGES = 500        # 单任务日志条数上限（长录播逐段剪切会刷很多行）
 
 
-def _new_task():
-    task_id = uuid.uuid4().hex[:12]
+def _runtime_tasks(stopping=False):
+    """在登记任务的同一把锁内决定是否退出，避免检查后又启动新任务。"""
+    global _stopping
     with TASKS_LOCK:
-        _gc_tasks_locked()
-        TASKS[task_id] = {"status": "running", "messages": [], "result": None,
-                          "error": None, "started": time.time()}
+        active = {}
+        paused = 0
+        for task in TASKS.values():
+            if task["status"] != "running":
+                continue
+            if task.get("control") == "paused":
+                paused += 1
+                continue
+            kind = task["kind"]
+            active[kind] = active.get(kind, 0) + 1
+        if stopping and not active:
+            _stopping = True
+        return {"active": active, "paused": paused}
+
+
+def _new_task(kind):
+    with TASKS_LOCK:
+        return _new_task_locked(kind=kind)
+
+
+def _new_task_locked(**metadata):
+    if _stopping:
+        raise HTTPException(503, "服务正在停止，请重新启动后再试")
+    _gc_tasks_locked()
+    task_id = uuid.uuid4().hex[:12]
+    TASKS[task_id] = {"status": "running", "messages": [], "result": None,
+                      "error": None, "started": time.time(), **metadata}
     return task_id
 
 
 def _gc_tasks_locked():
     """回收已完成任务，避免 TASKS 只增不减导致长跑进程内存持续增长。
 
-    调用方需已持有 TASKS_LOCK。规则：先按 TTL 清，超量再按启动时间淘汰最旧的
+    调用方需已持有 TASKS_LOCK。规则：先按 TTL 清，超量再按完成时间淘汰最旧的
     已完成任务；运行中的任务永不回收。
     """
     now = time.time()
     finished = [tid for tid, t in TASKS.items() if t["status"] != "running"]
     for tid in finished:
-        if now - TASKS[tid]["started"] > TASK_TTL_SEC:
+        if now - TASKS[tid]["finished"] > TASK_TTL_SEC:
             TASKS.pop(tid, None)
     finished = [tid for tid, t in TASKS.items() if t["status"] != "running"]
     if len(finished) > TASK_KEEP_MAX:
-        finished.sort(key=lambda tid: TASKS[tid]["started"])
+        finished.sort(key=lambda tid: TASKS[tid]["finished"])
         for tid in finished[:len(finished) - TASK_KEEP_MAX]:
             TASKS.pop(tid, None)
+
+
+class _BatchCancelled(Exception):
+    pass
 
 
 def _run_task(task_id, fn):
     def wrapper():
         try:
-            result = fn()
-            with TASKS_LOCK:
-                TASKS[task_id]["status"] = "done"
-                TASKS[task_id]["result"] = result
+            outcome = {"status": "done", "result": fn()}
+        except _BatchCancelled:
+            outcome = {"status": "cancelled"}
         except Exception as e:  # noqa: BLE001
-            with TASKS_LOCK:
-                TASKS[task_id]["status"] = "error"
-                TASKS[task_id]["error"] = str(e)
-    threading.Thread(target=wrapper, daemon=True).start()
+            outcome = {"status": "error", "error": str(e)}
+        with TASKS_LOCK:
+            TASKS[task_id].update(outcome, finished=time.time())
+    try:
+        threading.Thread(target=wrapper, daemon=True).start()
+    except RuntimeError as exc:
+        with TASKS_LOCK:
+            TASKS[task_id].update(status="error", error=str(exc), finished=time.time())
+        raise
 
 
 def _task_progress(task_id):
@@ -313,15 +349,54 @@ def browse(path: str = Query(default="")):
 # ---- 任务查询 ----
 
 @app.get("/api/task/{task_id}")
-def get_task(task_id: str):
+def get_task(task_id: str, summary: bool = False):
     with TASKS_LOCK:
         t = TASKS.get(task_id)
         if t is None:
             raise HTTPException(404, "任务不存在")
         data = {k: t[k] for k in ("status", "messages", "result", "error")}
+        if "batch_scope" in t:
+            data["control"] = t["control"] if t["status"] == "running" else t["status"]
         if "partial" in t:
             data["partial"] = list(t["partial"])
+            if summary and "batch_scope" in t and t["status"] in ("done", "cancelled"):
+                # 候选列表只展示歌名和时间，重连时无须传回整批转写。
+                data["result"] = {"results": data.pop("partial")}
         return data
+
+
+@app.post("/api/task/{task_id}/control")
+def control_batch(task_id: str, payload: dict):
+    action = payload.get("action")
+    if action not in ("pause", "resume", "cancel"):
+        raise HTTPException(400, "不支持的任务操作")
+    with _BATCH_CHANGED:
+        task = TASKS.get(task_id)
+        if not task or "batch_scope" not in task:
+            raise HTTPException(404, "找不到批量识别任务")
+        if task["status"] != "running" or _stopping:
+            raise HTTPException(409, "任务已结束或服务正在退出")
+        if task["control"] == "cancelling" and action != "cancel":
+            raise HTTPException(409, "任务正在取消")
+        if action == "pause" and task["control"] == "running":
+            task["control"] = "pausing"
+        elif action == "resume":
+            task["control"] = "running"
+        elif action == "cancel":
+            task["control"] = "cancelling"
+        _BATCH_CHANGED.notify_all()
+        return {"control": task["control"]}
+
+
+def _batch_checkpoint(task_id):
+    # 仅在片段之间等待，已完成的结果已写入磁盘，此时不持有模型锁。
+    with _BATCH_CHANGED:
+        task = TASKS[task_id]
+        if task["control"] == "pausing":
+            task["control"] = "paused"
+        _BATCH_CHANGED.wait_for(lambda: task["control"] != "paused")
+        if task["control"] == "cancelling":
+            raise _BatchCancelled
 
 
 # 每个页面只等待最近一次选定的素材。相同素材共用任务，限制 CPU 并发。
@@ -347,7 +422,7 @@ def api_waveform_prepare(payload: dict):
             tid, users = _WAVE_JOBS[key]
             users.add(client)
             return {"task_id": tid}
-        tid, users = _new_task(), {client}
+        tid, users = _new_task("波形生成"), {client}
         _WAVE_JOBS[key] = (tid, users)
 
     def run():
@@ -389,7 +464,7 @@ def api_analyze(payload: dict):
         raise HTTPException(400, "device 必须是 cpu 或 cuda")
     sess = _session_paths(video)
     candidate_file = _current_candidates_path(video, payload.get("review") is True, writing=True)
-    task_id = _new_task()
+    task_id = _new_task("演唱检测")
     log = _task_progress(task_id)
 
     def run():
@@ -451,8 +526,11 @@ def api_candidates(video: str = Query(...), review: bool = False):
     video = _require_video(video)
     path = _current_candidates_path(video, review)
     try:
-        return {"exists": path.exists(), "candidates": _parse_candidates_file(path),
-                "reviewed": path.name.endswith("-review-v2.txt")}
+        candidates = _parse_candidates_file(path)
+        scope = (_source_id(video), review)
+        batch, notice = _find_batch(scope, candidates, path.parent)
+        return {"exists": path.exists(), "candidates": candidates, "batch": batch, "batch_notice": notice,
+                "source_id": scope[0], "reviewed": path.name.endswith("-review-v2.txt")}
     except ValueError as e:
         raise HTTPException(400, f"候选清单格式错误: {e}")
 
@@ -518,7 +596,7 @@ def api_recognize(payload: dict):
     """识别一个时间段 [start, end) 的歌名候选（后台任务）。"""
     video = _require_video(payload.get("video"))
     start, end = _segment_payload(payload, video)
-    task_id = _new_task()
+    task_id = _new_task("单段识别")
     log = _task_progress(task_id)
     lang = payload.get("lang", "auto")
     sess = _session_paths(video)
@@ -562,7 +640,7 @@ def start_transcript(payload: dict):
             return {"task_id": None}
         if _transcript_jobs:
             raise HTTPException(409, "已有原声转写任务，请等待完成")
-        task_id = _new_task()
+        task_id = _new_task("全文转写")
         _transcript_jobs[item.folder] = task_id
 
     def run():
@@ -581,7 +659,7 @@ def api_transcribe(payload: dict):
     """仅转写候选段，供用户复制歌词自行搜索。"""
     video = _require_video(payload.get("video"))
     start, end = _segment_payload(payload, video)
-    task_id = _new_task()
+    task_id = _new_task("候选转写")
     log = _task_progress(task_id)
     sess = _session_paths(video)
     lang = payload.get("lang", "auto")
@@ -597,6 +675,76 @@ def api_transcribe(payload: dict):
     return {"task_id": task_id}
 
 
+def _source_id(video):
+    # 与音轨缓存使用相同的路径、文件大小和修改时间，避免同路径换片后串用结果。
+    return audio_cache_path(ROOT, video).stem
+
+
+def _clip_keys(candidates):
+    return tuple((c["index"], c["start"], c["end"]) for c in candidates)
+
+
+def _find_batch(scope, candidates, work):
+    """按原始候选清单恢复最近一批。页面筛选不改变任务启动时的范围。"""
+    available = set(_clip_keys(candidates))
+    with TASKS_LOCK:
+        _gc_tasks_locked()
+        for tid, task in reversed(TASKS.items()):
+            if task.get("batch_scope") != scope or task["status"] != "running":
+                continue
+            if not available.issuperset(task["clips"]):
+                return None, "原候选范围已变化"
+            return {"task_id": tid, "total": len(task["clips"]), "started": task["started"],
+                    "status": task["status"], "control": task["control"]}, ""
+    saved, notice = batch_store.read(batch_store.path_for(work, *scope), candidates)
+    if saved:
+        saved["status"] = "saved"
+    return saved, notice
+
+
+_batch_start_lock = threading.Lock()
+
+
+def _start_batch(scope, path, clips, lang, use_netease, payload, cands):
+    # 将断点校验和任务登记串行化，文件读写期间允许其他任务报告进度。
+    with _batch_start_lock:
+        with TASKS_LOCK:
+            for tid, task in TASKS.items():
+                if task.get("batch_scope") != scope or task["status"] != "running":
+                    continue
+                if task["clips"] == clips and task["options"] == (lang, use_netease):
+                    return tid, task["started"], None
+                raise HTTPException(409, "该素材正在识别另一批候选，请等待完成后再更改识别范围或来源")
+        resume = payload.get("resume_from")
+        retained = []
+        if resume is None and "replace_batch" in payload:
+            # 确认对话框打开期间，另一个标签页可能已完成新批次。
+            saved, _ = batch_store.read(path, cands)
+            if (saved and saved["task_id"]) != payload["replace_batch"]:
+                raise HTTPException(409, "已有新的识别进度，请先重新连接")
+        if resume is not None:
+            saved, notice = batch_store.read(path, cands)
+            if not saved or saved["task_id"] != resume or tuple(saved["clips"]) != clips:
+                raise HTTPException(409, notice or "识别进度已变化，请重新连接")
+            if (saved["lang"], saved["use_netease"]) != (lang, use_netease):
+                raise HTTPException(409, "请使用上次的识别语言和检索来源继续")
+            retained = [row for row in saved["results"] if not row.get("error")]
+            if len(retained) == len(clips):
+                raise HTTPException(409, "该批识别已完成，请重新连接查看结果")
+        with TASKS_LOCK:
+            tid = _new_task_locked(kind="批量识别", control="running", batch_scope=scope,
+                                   clips=clips, options=(lang, use_netease),
+                                   partial=list(retained))
+            started = TASKS[tid]["started"]
+        try:
+            batch_store.save(path, tid, clips, lang, use_netease, retained)
+        except (OSError, ValueError) as exc:
+            with TASKS_LOCK:
+                TASKS.pop(tid, None)
+            raise HTTPException(500, "无法保存识别进度，请检查工作目录和磁盘空间") from exc
+        return tid, started, retained
+
+
 @app.post("/api/recognize-all")
 def api_recognize_all(payload: dict):
     """依次识别所有候选段，逐段返回结果。
@@ -604,8 +752,13 @@ def api_recognize_all(payload: dict):
     一次任务跑完所有段，避免每个段都触发模型加载；进度按段数推进。
     """
     video = _require_video(payload.get("video"))
+    review = payload.get("review") is True
+    scope = (_source_id(video), review)
+    if payload.get("source_id", scope[0]) != scope[0]:
+        raise HTTPException(409, "视频文件已变化，请重新打开素材")
     try:
-        cands = _load_candidates_payload(video, payload.get("review") is True)
+        cands = _load_candidates_payload(video, review)
+        all_candidates = cands
         if payload.get("indices") is not None:
             indices = payload["indices"]
             if not isinstance(indices, list) or not all(type(i) is int for i in indices):
@@ -616,38 +769,66 @@ def api_recognize_all(payload: dict):
         raise HTTPException(400, f"候选清单格式错误: {e}")
     if not cands:
         raise HTTPException(400, "候选清单为空，请先执行分析")
+    clips = _clip_keys(cands)
+    if "clips" in payload and payload["clips"] != [list(clip) for clip in clips]:
+        raise HTTPException(409, "候选范围已变化，请重新加载后再识别")
     duration = _checked_video_duration(video)
     for c in cands:
         _validate_segment(c["start"], c["end"], duration)
-    task_id = _new_task()
-    log = _task_progress(task_id)
     lang = payload.get("lang", "auto")
+    use_netease = payload.get("use_netease") is True
+    if lang not in LANGUAGES:
+        raise HTTPException(400, "不支持的识别语言")
+    if len(set(clips)) != len(clips):
+        raise HTTPException(400, "候选编号和时间重复，请检查候选清单")
     sess = _session_paths(video)
+    path = batch_store.path_for(sess["temp"], *scope)
+    task_id, started, retained = _start_batch(
+        scope, path, clips, lang, use_netease, payload, all_candidates)
+    if retained is None:
+        return {"task_id": task_id, "total": len(clips), "started": started, "reused": True}
+    log = _task_progress(task_id)
+
+    def progress(message):
+        with TASKS_LOCK:
+            if TASKS[task_id]["control"] == "cancelling":
+                raise _BatchCancelled
+        log(message)
 
     def run():
-        results = []
-        for i, c in enumerate(cands, 1):
-            log(f"[{i}/{len(cands)}] 识别 {c['start_str']} ~ {c['end_str']}...")
+        results = dict(zip(_clip_keys(retained), retained))
+        summaries = list(retained)
+        for key, c in zip(clips, cands):
+            if key in results:
+                continue
+            _batch_checkpoint(task_id)
+            if _source_id(video) != scope[0]:
+                raise RuntimeError("视频文件已变化，已停止批量识别")
+            log(f"[{len(results)+1}/{len(cands)}] 识别 {c['start_str']} ~ {c['end_str']}...")
             start, end = c["start"], c["end"]
             try:
                 res = recognize_segment(video, start, end, lang=lang,
-                                        use_netease=payload.get("use_netease") is True,
-                                        work_dir=str(sess["temp"]), progress_cb=log)
+                                        use_netease=use_netease,
+                                        work_dir=str(sess["temp"]), progress_cb=progress)
+            except _BatchCancelled:
+                raise
             except Exception as exc:
-                log(f"第 {i} 段失败：{exc}")
-                res = {"error": str(exc), "candidates": []}
-            results.append({"index": c["index"], "start": start,
-                            "start_str": c["start_str"], "end": end,
-                            "end_str": c["end_str"], **res})
+                progress(f"第 {c['index']} 段失败：{exc}")
+                res = {"error": str(exc) or "识别失败", "candidates": []}
+            if _source_id(video) != scope[0]:
+                raise RuntimeError("视频文件已变化，已停止批量识别")
+            results[key] = {**c, **res}
+            summaries.append(batch_store.summary(results[key]))
+            try:
+                batch_store.save(path, task_id, clips, lang, use_netease, summaries)
+            except (OSError, ValueError) as exc:
+                raise RuntimeError("保存进度失败，请检查工作目录和磁盘空间后重新连接") from exc
             with TASKS_LOCK:
-                TASKS[task_id].setdefault("partial", []).append({
-                    key: results[-1][key] for key in
-                    ("index", "start", "end", "candidates", "error", "reason", "notice") if key in results[-1]
-                })
-        return {"results": results}
+                TASKS[task_id]["partial"].append(summaries[-1])
+        return {"results": [results[key] for key in clips]}
 
     _run_task(task_id, run)
-    return {"task_id": task_id}
+    return {"task_id": task_id, "total": len(clips), "started": started, "reused": False}
 
 
 def _load_candidates_payload(video_arg="", review=False):
@@ -717,7 +898,7 @@ _EXPORT_SLOT = threading.Lock()
 @app.post("/api/cut")
 def api_cut(payload: dict):
     options, _, _ = _cut_request(payload)
-    task_id = _new_task()
+    task_id = _new_task("剪切导出")
     log = _task_progress(task_id)
 
     def run():
@@ -750,8 +931,17 @@ def api_select_video(payload: dict):
     global CURRENT_VIDEO_REQ
     CURRENT_VIDEO_REQ = str(Path(video))
     sess = _session_paths(video)
+    source = _source_id(video)
+    with TASKS_LOCK:
+        _gc_tasks_locked()
+        batch_review = next((t["batch_scope"][1] for t in reversed(TASKS.values())
+                             if "batch_scope" in t and t["batch_scope"][0] == source
+                             and t["status"] == "running"), None)
+    if batch_review is None:
+        batch_review = batch_store.latest_mode(sess["temp"], source)
     return {"video": video, "dir": str(_session_dir(video)),
-            "temp": str(sess["temp"]), "result": str(sess["result"])}
+            "temp": str(sess["temp"]), "result": str(sess["result"]),
+            "batch_review": batch_review}
 
 
 # ---- 拖入定位：按文件名在本地磁盘找视频路径 ----
@@ -885,4 +1075,4 @@ def index():
 if __name__ == "__main__":
     from amc.runtime import main
 
-    raise SystemExit(main(app, ROOT / ".amc-runtime"))
+    raise SystemExit(main(app, ROOT / ".amc-runtime", task_snapshot=_runtime_tasks))

@@ -31,6 +31,17 @@ def _show(info):
     return url
 
 
+def _show_tasks(info):
+    if "tasks" not in info:
+        return
+    tasks = info["tasks"]
+    active = tasks["active"]
+    detail = "、".join(f"{name} {count}" for name, count in active.items())
+    print(f"运行中 {sum(active.values())} 项" + (f"（{detail}）" if detail else ""))
+    if tasks["paused"]:
+        print(f"已暂停批量识别 {tasks['paused']} 项，进度已保存。")
+
+
 def _existing(state, args):
     try:
         info = json.loads(state.read_text(encoding="utf-8"))
@@ -45,11 +56,17 @@ def _existing(state, args):
         return 1
 
     url = _show(info)
+    if args.status:
+        _show_tasks(info)
     if not (args.status or args.stop or args.no_browser):
         webbrowser.open(url)
     if args.stop:
         # 只向本次启动的实例发请求，不按 PID 或端口结束进程。
-        state.with_suffix(".stop").write_text(instance, encoding="ascii")
+        request = uuid.uuid4().hex
+        token = f"{instance}:{request}" if "tasks" in info else instance
+        draft = state.with_suffix(f".{request}.tmp")
+        draft.write_text(token, encoding="ascii")
+        draft.replace(state.with_suffix(".stop"))
         for _ in range(100):
             time.sleep(0.1)
             try:
@@ -58,6 +75,10 @@ def _existing(state, args):
                 break
             if current["instance"] != instance:
                 break
+            if current.get("blocked") == request:
+                _show_tasks(current)
+                print("服务仍在运行。请等待任务完成，或在网页暂停批量识别后再停止。")
+                return 1
         else:
             print("尚未确认退出，请稍后再次查询状态。")
             return 1
@@ -65,7 +86,7 @@ def _existing(state, args):
     return 0
 
 
-def main(app, directory):
+def main(app, directory, *, task_snapshot=None):
     parser = argparse.ArgumentParser(description="AutoMusicCut Web 服务")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
@@ -92,22 +113,48 @@ def main(app, directory):
         instance = uuid.uuid4().hex
 
         class LocalServer(uvicorn.Server):
-            async def main_loop(self):
-                # Uvicorn 成功绑定后才发布地址，兼容 --port 0。
-                port = self.servers[0].sockets[0].getsockname()[1]
-                info = dict(pid=os.getpid(), port=port, instance=instance)
+            blocked = None
+
+            def publish(self, tasks):
+                info = dict(pid=os.getpid(), port=self.port, instance=instance)
+                if tasks is not None:
+                    info["tasks"] = tasks
+                if self.blocked:
+                    info["blocked"] = self.blocked
                 temp = state.with_suffix(".tmp")
                 temp.write_text(json.dumps(info), encoding="utf-8")
                 temp.replace(state)
+                self.last_tasks = tasks
+                return info
+
+            async def main_loop(self):
+                # Uvicorn 成功绑定后才发布地址，兼容 --port 0。
+                self.port = self.servers[0].sockets[0].getsockname()[1]
+                info = self.publish(task_snapshot() if task_snapshot else None)
                 url = _show(info)
                 if not args.no_browser:
                     threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
                 await super().main_loop()
 
             async def on_tick(self, counter):
-                if counter % 5 == 0 and stop.exists():
-                    if stop.read_bytes() == instance.encode("ascii"):
-                        self.should_exit = True
+                if counter % 5 == 0:
+                    try:
+                        token = stop.read_text(encoding="ascii") if stop.exists() else ""
+                        target, _, request = token.partition(":")
+                        stopping = target == instance and request != self.blocked
+                        tasks = task_snapshot(stopping) if task_snapshot else None
+                        if stopping and tasks and tasks["active"]:
+                            # 只拒绝本次请求，避免任务完成后因残留请求意外退出。
+                            self.blocked = request
+                            self.publish(tasks)
+                            stop.unlink(missing_ok=True)
+                        elif stopping:
+                            self.should_exit = True
+                        elif tasks != self.last_tasks:
+                            self.publish(tasks)
+                    except (OSError, UnicodeError):
+                        # 状态文件短时被占用时，下一轮再刷新。
+                        pass
                 return await super().on_tick(counter)
 
         config = uvicorn.Config(app, host="127.0.0.1", port=args.port)

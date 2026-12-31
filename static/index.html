@@ -28,9 +28,13 @@
   <section class="panel" id="panel-cand">
     <div class="tools">
       <button id="btn-recognize-all">批量识别歌名</button>
+      <button id="recognition-pause" hidden>暂停</button>
+      <button id="recognition-cancel" hidden title="结束本批，保留已保存的结果">取消本批</button>
+      <button id="recognition-resume" class="primary" hidden>继续识别</button>
       <label title="将筛选后的转写短词发送给网易云音乐，未匹配时使用默认来源"><input type="checkbox" id="use-netease" autocomplete="off"> 网易云文字检索</label>
       <label title="下次分析时，对长段提出拆分建议，将疑似背景音乐和短段单列"><input type="checkbox" id="review-mode" checked> 连歌复核</label>
       <span id="recognition-state" role="status"></span>
+      <button id="recognition-reconnect" hidden>重新连接</button>
       <button id="recognition-review" hidden>查看结果</button>
       <div id="candidate-filters">
         <label><input id="show-review" type="checkbox"> <span id="review-count">含待核对</span></label>
@@ -275,6 +279,8 @@ let videoRequest = 0;
 let candidatesRequest = 0;
 const recognition = new Map();
 let batchResults = null, draggedCandidate = null;
+let batchView = null, candidateSource = '';
+let recognitionRevision = 0;
 let songsRequest = 0;
 let saveQueue = Promise.resolve();
 const transcriptTabs = new Map();
@@ -393,10 +399,9 @@ async function setVideo(path, reload = false) {
     try { localStorage.setItem('amc_video', video); } catch {}
     if (changed || reload || !songsLoaded) {
       videoRevision++;
-      recognition.clear();
-      batchResults = draggedCandidate = null;
-      $('recognition-review').hidden = true;
-      $('recognition-state').textContent = '';
+      if (typeof session.batch_review === 'boolean') $('review-mode').checked = session.batch_review;
+      candidateSource = '';
+      resetRecognition();
       window.exportUI?.reset();
       songRevision++;
       songsLoaded = false;
@@ -442,29 +447,37 @@ function log(msg) {
 }
 
 // ---------- 任务轮询 ----------
-async function pollTask(taskId, onDone, onError, onProgress) {
+async function pollTask(taskId, onDone, onError, onProgress, batch = null) {
   if (!taskId) throw new Error('未能启动任务，请重试');
-  let seenMessages = [];
+  let seenMessages = batch?.restored ? null : [];
   for (;;) {
-    const r = await apiRequest(`/api/task/${taskId}`);
-    $('progress').style.display = 'block';
+    if (batch && batch !== batchView) return;
+    const r = await apiRequest(`/api/task/${taskId}` + (batch ? '?summary=true' : ''));
+    if (batch && batch !== batchView) return;
+    if (!batch) $('progress').style.display = 'block';
     const msgs = r.messages || [];
-    if (onProgress) onProgress(msgs.at(-1) || '', r.partial || []);
-    if (msgs.length) $('progress').textContent = msgs[msgs.length - 1];
+    const finished = r.status === 'done' || r.status === 'cancelled';
+    if (onProgress && (!batch || !finished)) onProgress(msgs.at(-1) || '', r.partial || [], r.control);
+    if (!batch && msgs.length) $('progress').textContent = msgs[msgs.length - 1];
+    if (seenMessages === null) seenMessages = msgs;
     let overlap = Math.min(seenMessages.length, msgs.length);
     while (overlap && !seenMessages.slice(-overlap).every((msg, i) => msg === msgs[i])) overlap--;
     msgs.slice(overlap).forEach(log);
     seenMessages = msgs;
-    if (r.status === 'done') { $('progress').textContent = '完成'; await onDone(r.result); break; }
+    if (finished) {
+      if (!batch) $('progress').textContent = '完成';
+      await onDone(r.result, r.status);
+      break;
+    }
     if (r.status === 'error') {
-      $('progress').textContent = '失败';
+      if (!batch) $('progress').textContent = '失败';
       log('错误: ' + r.error);
       if (onError) onError(r.error);
       break;
     }
     await new Promise(res => setTimeout(res, 1000));
   }
-  setTimeout(() => $('progress').style.display = 'none', 3000);
+  if (!batch) setTimeout(() => $('progress').style.display = 'none', 3000);
 }
 
 // ---------- 候选清单 ----------
@@ -474,9 +487,11 @@ function candidateUrl(video) {
 async function loadCandidates(video = currentVideo) {
   if (video !== currentVideo) return;
   const revision = videoRevision, request = ++candidatesRequest;
+  const view = batchView;
   const r = video ? await apiRequest(candidateUrl(video)) :
     {exists: false, candidates: []};
   if (video !== currentVideo || revision !== videoRevision || request !== candidatesRequest) return;
+  if (video && view === batchView && r.source_id) restoreBatch(r);
   const tb = $('tbl-cand').querySelector('tbody');
   window.waveEditor?.resetCandidateRows();
   $('review-count').textContent = '含待核对';
@@ -535,7 +550,10 @@ async function loadCandidates(video = currentVideo) {
 }
 
 ['filter-min-duration', 'filter-min-confidence','show-review','review-mode'].forEach(id => {
-  $(id).addEventListener('input', () => loadCandidates().catch(reportError));
+  $(id).addEventListener('input', () => {
+    if (id === 'review-mode') resetRecognition();
+    loadCandidates().catch(reportError);
+  });
 });
 $('btn-clear-candidate-filters').onclick = () => {
   $('show-review').checked = true;
@@ -607,13 +625,14 @@ async function addCandidate(c) {
 // ---------- 歌名识别 ----------
 async function recognizeSegment(start, end, startStr, endStr, clip) {
   if (!currentVideo) { alert('请先填写视频路径'); return; }
-  const video = currentVideo, revision = videoRevision;
+  const video = currentVideo, revision = recognitionRevision;
+  const active = () => video === currentVideo && revision === recognitionRevision;
   showRecognizeModal('识别中…', '正在转写歌词，请稍候');
   const publish = result => {
-    if (clip && video === currentVideo && revision === videoRevision) publishMatch(clip.matchKey, result);
+    if (clip && active()) publishMatch(clip.matchKey, result);
   };
   const fail = error => {
-    if (video !== currentVideo || revision !== videoRevision) return;
+    if (!active()) return;
     publish({error});
     $('recognize-head').textContent = '识别失败';
     $('recognize-transcript').textContent = error;
@@ -626,9 +645,9 @@ async function recognizeSegment(start, end, startStr, endStr, clip) {
     });
     await pollTask(r.task_id, result => {
       publish(result);
-      if (video === currentVideo && revision === videoRevision) renderRecognizeResult(result, startStr, endStr);
+      if (active()) renderRecognizeResult(result, startStr, endStr);
     }, fail, msg => {
-      if (msg && video === currentVideo && revision === videoRevision) $('recognize-transcript').textContent = msg;
+      if (msg && active()) $('recognize-transcript').textContent = msg;
     });
   } catch (error) { fail(error.message); }
 }
@@ -714,49 +733,211 @@ $('btn-copy-transcript-panel').onclick = async () => {
   }
 };
 
-async function recognizeAll() {
+function batchBusy(busy) {
+  const button = $('btn-recognize-all');
+  button.disabled = busy;
+  button.hidden = busy && !!batchView?.task_id;
+  $('recognition-pause').hidden = $('recognition-cancel').hidden = !button.hidden;
+  button.textContent = busy ? '识别中…' : '批量识别歌名';
+  button.setAttribute('aria-busy', String(busy));
+  $('recognition-resume').disabled = busy;
+}
+
+function renderBatchControl(view, control) {
+  view.control = control;
+  const pause = $('recognition-pause');
+  const waiting = control === 'pausing';
+  pause.textContent = waiting ? '撤回暂停' : control === 'paused' ? '继续' : '暂停';
+  pause.title = control === 'running' ? '保存当前片段后暂停' : '继续本批识别';
+  pause.disabled = $('recognition-cancel').disabled = view.sending || control === 'cancelling';
+}
+
+async function controlBatch(action) {
+  const view = batchView;
+  if (!view?.task_id || view.sending) return;
+  if (action === 'cancel' && !confirm('取消本批识别？已保存的结果会保留，之后可继续剩余片段。')) return;
+  view.sending = true;
+  renderBatchControl(view, view.control);
+  try {
+    const response = await apiRequest('/api/task/' + view.task_id + '/control', {
+      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({action}),
+    });
+    if (batchView === view) view.control = response.control;
+  } catch (error) {
+    if (batchView === view) log('批量识别操作失败：' + error.message);
+  } finally {
+    view.sending = false;
+    if (batchView === view) renderBatchControl(view, view.control);
+  }
+}
+$('recognition-pause').onclick = () => controlBatch(batchView?.control === 'running' ? 'pause' : 'resume');
+$('recognition-cancel').onclick = () => controlBatch('cancel');
+
+function resetRecognition() {
+  recognitionRevision++;
+  batchView = batchResults = draggedCandidate = null;
+  recognition.clear();
+  $('recognition-resume').hidden = true;
+  $('recognition-review').hidden = true;
+  $('recognition-reconnect').hidden = true;
+  $('recognition-state').textContent = '';
+  $('recognize-modal').style.display = 'none';
+  batchBusy(false);
+}
+
+function restoreBatch(data) {
+  if (candidateSource && data.source_id !== candidateSource) resetRecognition();
+  candidateSource = data.source_id;
+  if (batchView?.starting) return;
+  if (data.batch) {
+    const task = data.batch;
+    if (batchView?.task_id === task.task_id) return;
+    if (task.status === 'saved') {
+      batchView = task;
+      batchBusy(false);
+      for (const row of task.results) recognition.set(matchKey(row), row);
+      showBatchSummary(task.results, task.total, true);
+    } else {
+      watchBatch(task, true);
+    }
+    return;
+  }
+  if (batchView || data.batch_notice || !$('recognition-reconnect').hidden) {
+    resetRecognition();
+    $('recognition-state').textContent = data.batch_notice || '未找到可恢复的任务，可重新识别';
+  }
+}
+
+function showBatchSummary(results, total, saved, cancelled = false) {
+  const hints = results.filter(r => isAnnouncement(r.candidates?.[0])).length;
+  const found = results.filter(r => r.candidates?.length).length - hints;
+  const failed = results.filter(r => r.error).length;
+  const remaining = total - results.length;
+  const prefix = cancelled ? '已取消 · 已保存 ' + results.length + '/' + total :
+    remaining ? '已保存 ' + results.length + '/' + total :
+    (saved ? '已恢复 ' : '完成 ') + total + ' 段';
+  $('recognition-state').textContent = prefix + ' · 匹配 ' + found +
+    (hints ? ' · 报幕待核 ' + hints : '') + ' · 未匹配 ' + (results.length-found-hints-failed) +
+    ' · 失败 ' + failed + (remaining ? ' · 待处理 ' + remaining : '');
+  const resume = $('recognition-resume');
+  resume.hidden = remaining + failed === 0;
+  resume.textContent = (remaining ? '继续识别 ' : '重试失败 ') + (remaining + failed) + ' 段';
+  $('recognition-reconnect').hidden = true;
+  $('recognition-review').hidden = !results.length;
+  batchResults = {results: [...results].sort((a, b) => a.index - b.index)};
+}
+
+async function watchBatch(task, restored) {
+  const view = batchView = {...task, restored};
+  const state = $('recognition-state'), total = task.total;
+  let completed = 0;
+  function applyResults(results) {
+    if (results.length <= completed) return;
+    for (const res of results.slice(completed)) recognition.set(matchKey(res), res);
+    completed = results.length;
+    document.querySelectorAll('#tbl-cand tr.cand').forEach(paintMatch);
+  }
+  batchBusy(true);
+  renderBatchControl(view, task.control || 'running');
+  batchResults = null;
+  $('recognition-resume').hidden = true;
+  $('recognition-review').hidden = true;
+  $('recognition-reconnect').hidden = true;
+  state.textContent = restored ? '正在恢复批量识别…' : '正在启动 0/' + total;
+  try {
+    await pollTask(task.task_id, (result, status) => {
+      // 完成时只补上最后一次轮询后产生的结果，避免覆盖后续单段识别。
+      applyResults(result.results);
+      showBatchSummary(result.results, total, false, status === 'cancelled');
+    }, error => {
+      state.textContent = '识别中断 ' + completed + '/' + total + ' · ' + error;
+      $('recognition-reconnect').hidden = false;
+      batchView = null;
+    }, (msg, partial, control = 'running') => {
+      applyResults(partial);
+      if (!view.sending) renderBatchControl(view, control);
+      const count = completed + '/' + total;
+      if (control === 'paused') {
+        state.textContent = '已暂停 · 已保存 ' + count + ' 段';
+        return;
+      }
+      if (control === 'pausing' || control === 'cancelling') {
+        state.textContent = (control === 'pausing' ? '当前片段保存后暂停' : '正在取消，等待当前步骤结束') +
+          ' · 已保存 ' + count;
+        return;
+      }
+      const seconds = Math.max(0, Math.floor(Date.now()/1000 - task.started));
+      state.textContent = '已识别 ' + count + ' · ' + seconds + ' 秒 · ' + (msg || '处理中…');
+    }, view);
+  } catch (error) {
+    if (view !== batchView) return;
+    state.textContent = '进度连接中断 · ' + error.message;
+    $('recognition-reconnect').hidden = false;
+    batchView = null;
+  } finally {
+    if (view === batchView || !batchView) batchBusy(false);
+  }
+}
+
+$('recognition-reconnect').onclick = () => loadCandidates().catch(reportError);
+
+async function recognizeAll(resume = false) {
   if (!currentVideo) { alert('请先填写视频路径'); return; }
-  const video = currentVideo, revision = videoRevision;
+  const video = currentVideo, revision = recognitionRevision, previous = batchView;
   const review = $('review-mode').checked;
   const c = await apiRequest(candidateUrl(video));
-  if (review !== $('review-mode').checked) return;
-  if (video !== currentVideo || revision !== videoRevision) return;
-  if (!c.exists || !c.candidates.length) {
-    alert('候选清单为空，请先点击分析'); return;
+  if (previous !== batchView || revision !== recognitionRevision || video !== currentVideo) return;
+  if (c.source_id && c.source_id !== candidateSource) {
+    await loadCandidates(video);
+    return alert('素材已变化，请核对候选后重新识别');
   }
-  c.candidates = c.candidates.filter(candidateMatchesFilters);
-  if (!c.candidates.length) return alert('当前没有可见候选，请调整筛选条件');
-  if (!confirm(`逐段识别当前显示的 ${c.candidates.length} 段？识别会使用本地人声转写，并向歌词检索服务发送查询词。`)) return;
-  const state = $('recognition-state'), total = c.candidates.length;
-  const active = () => video === currentVideo && revision === videoRevision;
-  const started = Date.now();
-  let completed = 0;
-  const fail = msg => { if (active()) state.textContent = '识别中断 ' + completed + '/' + total + ' · ' + msg; };
-  state.textContent = '正在启动 0/' + total;
-  $('recognition-review').hidden = true;
+  if (c.batch?.status === 'running') {
+    if (previous?.task_id !== c.batch.task_id) await watchBatch(c.batch, true);
+    return;
+  }
+  if (!c.exists || !c.candidates.length) return alert('候选清单为空，请先点击分析');
+  const saved = c.batch;
+  const useNetease = $('use-netease').checked;
+  let clips, message;
+  if (resume) {
+    if (!saved || saved.task_id !== previous?.task_id) {
+      await loadCandidates(video);
+      return alert('上次识别进度已变动，请核对最新结果');
+    }
+    if (saved.use_netease !== useNetease) {
+      return alert('继续上次识别前，请' + (saved.use_netease ? '勾选' : '取消勾选') + '「网易云文字检索」');
+    }
+    clips = saved.clips;
+    const done = saved.results.filter(row => !row.error).length;
+    message = `沿用上次的范围，跳过已处理的 ${done} 段，继续识别剩余及失败的 ${clips.length-done} 段？`;
+  } else {
+    clips = c.candidates.filter(candidateMatchesFilters).map(item => [item.index, item.start, item.end]);
+    if (!clips.length) return alert('当前没有可见候选，请调整筛选条件');
+    message = `逐段识别当前显示的 ${clips.length} 段？` + (saved ? '新批次会替换上次保存的识别记录。' : '');
+  }
+  if (!confirm(message + '识别会向' + (useNetease ? '网易云音乐及默认检索服务' : '默认检索服务') + '发送转写短词。')) return;
+  const view = batchView = {starting:true};
+  batchBusy(true);
+  $('recognition-state').textContent = '正在启动批量识别…';
   try {
-    const r = await apiRequest('/api/recognize-all', {
+    const task = await apiRequest('/api/recognize-all', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({video, review, use_netease:$('use-netease').checked, indices:c.candidates.map(item => item.index)}),
+      body: JSON.stringify({
+        video, review, use_netease:useNetease, source_id:c.source_id,
+        indices:clips.map(clip => clip[0]), clips,
+        ...(resume ? {resume_from:saved.task_id, lang:saved.lang} : {replace_batch:saved?.task_id ?? null}),
+      }),
     });
-    await pollTask(r.task_id, result => {
-      if (!active()) return;
-      batchResults = result;
-      for (const res of result.results) publishMatch(matchKey(res), res);
-      const hints = result.results.filter(r => isAnnouncement(r.candidates?.[0])).length;
-      const found = result.results.filter(r => r.candidates?.length).length - hints;
-      const failed = result.results.filter(r => r.error).length;
-      state.textContent = '完成 ' + total + ' 段 · 匹配 ' + found +
-        (hints ? ' · 报幕待核 ' + hints : '') + ' · 未匹配 ' + (total-found-hints-failed) + ' · 失败 ' + failed;
-      $('recognition-review').hidden = false;
-    }, fail, (msg, partial) => {
-      if (!active()) return;
-      for (const res of partial.slice(completed)) publishMatch(matchKey(res), res);
-      completed = partial.length;
-      state.textContent = '已识别 ' + completed + '/' + total + ' · ' +
-        Math.floor((Date.now()-started)/1000) + ' 秒 · ' + (msg || '处理中…');
-    });
-  } catch (error) { fail(error.message); }
+    if (batchView === view) {
+      await watchBatch({total:clips.length, started:Date.now()/1000, ...task}, task.reused);
+    }
+  } catch (error) {
+    if (batchView !== view) return;
+    batchView = null;
+    batchBusy(false);
+    $('recognition-state').textContent = error.message;
+    $('recognition-reconnect').hidden = false;
+  }
 }
 $('recognition-review').onclick = () => {
   if (!batchResults) return;
@@ -830,7 +1011,8 @@ async function fillSongName(startStr, endStr, title) {
   }
 }
 
-$('btn-recognize-all').onclick = recognizeAll;
+$('btn-recognize-all').onclick = () => recognizeAll().catch(reportError);
+$('recognition-resume').onclick = () => recognizeAll(true).catch(reportError);
 
 // ---------- 最终清单 ----------
 async function loadSongs(video = currentVideo) {
@@ -1235,7 +1417,7 @@ function jumpTo(sec) {
 
 // ---------- 初始加载 ----------
 // 长任务显示忙碌状态，避免重复点击启动多个分析或剪切任务。
-['btn-analyze', 'btn-cut', 'btn-save-songs', 'btn-recognize-all'].forEach(id => {
+['btn-analyze', 'btn-cut', 'btn-save-songs'].forEach(id => {
   const button = $(id), action = button.onclick;
   button.onclick = async () => {
     const label = button.textContent;
