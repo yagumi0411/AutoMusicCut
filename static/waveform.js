@@ -38,13 +38,19 @@ let selected = null, cancel = null, frame = 0, timer = 0, pending = null;
 let selecting = false, dropCell = null;
 const candidates = new Map(), past = [], future = [];
 const layers = [overview, el('wave-data')];
+const volume = createVolumeEditor({
+  player, surface, color, gesture, status, record, focus,
+  getView: () => ({left, span, total, ready, selected:valid(selected) ? range(selected) : null}),
+  busy: () => !!cancel,
+  repaint: () => layers.forEach(paint),
+});
 
 function status(text, retry = false) {
   el('wave-status').textContent = text;
   el('wave-status').title = text;
   el('wave-retry').hidden = !retry;
 }
-function open(video) {
+function open(video, volumeData) {
   cancel?.();
   selecting = false;
   el('wave-select').setAttribute('aria-pressed','false');
@@ -53,12 +59,14 @@ function open(video) {
   total = left = span = 0;
   past.length = future.length = 0;
   candidates.clear();
+  volume.open(video, volumeData);
   sync();
   prepare();
 }
 async function prepare() {
   const token = ++generation;
   ready = false;
+  volume.sync();
   clearTimeout(timer);
   timer = 0;
   pending?.abort();
@@ -85,6 +93,7 @@ async function prepare() {
         span = Math.min(3000, total);
         left = 0;
         status('Shift 拖动划选 · 空格播放 · 拖橙色指针到清单时间框');
+        volume.sync();
         focus();
         resume();
         return;
@@ -137,7 +146,9 @@ function surface(canvas) {
   ctx.clearRect(0, 0, w, h);
   return {ctx, w, h};
 }
-const color = name => getComputedStyle(document.body).getPropertyValue('--' + name);
+function color(name) {
+  return getComputedStyle(document.body).getPropertyValue('--' + name);
+}
 function paint(canvas) {
   const surfaceInfo = surface(canvas);
   if (!surfaceInfo || !ready) return;
@@ -162,10 +173,15 @@ function paint(canvas) {
     ctx.fillStyle = color('wave');
     const dx = data.step * 10 * w / size, scale = (h-top) / 65536;
     const first = (data.start * 10 - offset) * w / size;
+    const ranges = volume.ranges;
+    let j = 0;
     for (let i = 0; i < data.peaks.length; i += 2) {
       const x = first + i / 2 * dx;
       if (x < -dx || x > w) continue;
-      const low = data.peaks[i], high = data.peaks[i+1];
+      const tick = (data.start + i / 2 * data.step) * 10;
+      while (j < ranges.length && tick >= ranges[j][1]) j++;
+      const gain = j < ranges.length && tick >= ranges[j][0] ? ranges[j][2] / 100 : 1;
+      const low = clamp(data.peaks[i]*gain,-32768,32767), high = clamp(data.peaks[i+1]*gain,-32768,32767);
       ctx.fillRect(Math.floor(x), mid-high*scale, Math.ceil(dx), Math.max(1,(high-low)*scale));
     }
   }
@@ -198,12 +214,14 @@ function overlay() {
   }
   ctx.fillStyle = color('play');
   const x = xOf(player.currentTime * 10);
+  volume.position(x, s.w);
   ctx.fillRect(x-1, 0, 2, h);
   ctx.beginPath();
   ctx.moveTo(x-6, 0); ctx.lineTo(x+6, 0); ctx.lineTo(x, 8); ctx.fill();
 }
 function draw() {
   layers.forEach(paint);
+  volume.draw();
   overlay();
   if (ready && detail.clientWidth && !timer) {
     timer = setTimeout(() => { timer = 0; layers.forEach(fetchLayer); }, 50);
@@ -270,6 +288,7 @@ function sync() {
   el('time-panel').querySelectorAll('[data-adjust]').forEach(b => b.disabled = !ok);
   el('wave-undo').disabled = !past.length;
   el('wave-redo').disabled = !future.length;
+  volume.sync();
   overlay();
 }
 function select(row, locate = true) {
@@ -386,7 +405,9 @@ function history(undo) {
   const action = (undo ? past : future).pop();
   if (!action) return;
   const {item, row, index, add, autosave} = action;
-  if (item) {
+  if (action.volume) {
+    volume.restore(undo ? action.before : action.after);
+  } else if (item) {
     update(item, undo ? action.before : action.after);
     if (item.row) select(item.row);
     if (!item.original) markSongsDirty();
@@ -669,7 +690,7 @@ function init() {
   new ResizeObserver(() => { cancel?.(); draw(); resume(); }).observe(detail);
   new MutationObserver(draw).observe(document.body, {attributes: true, attributeFilter: ['class']});
 }
-window.waveEditor = {init, open, candidate, resetCandidateRows, select, bindSong, added, remove,
+window.waveEditor = {init, open, volume, candidate, resetCandidateRows, select, bindSong, added, remove,
   locate(seconds) {
     if (!cancel) view(Math.round(seconds * 10 - span * .25));
   },

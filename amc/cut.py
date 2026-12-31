@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from .export import command, profile
+from .export import command, profile, volume_profile
 from .timefmt import end_in_range, format_time, parse_time, segment_duration
 
 _INVALID_FS_CHARS = re.compile(r'[\\/:*?"<>|\s]+')
@@ -193,7 +193,8 @@ def export_plan(video, songs, out_dir, duration, spec, pad=0, min_duration=0, se
 
 
 def cut(video, songlist_path, out_dir="output", pad=0.0, min_duration=0.0,
-        overwrite=False, progress_cb=None, *, export=None, snapshot=None, selected_indices=None):
+        overwrite=False, progress_cb=None, *, export=None, snapshot=None, selected_indices=None,
+        volumes=()):
     """按清单顺序执行，Web 任务可传入启动时冻结的片段。"""
     def log(msg):
         print(msg, flush=True)
@@ -226,7 +227,8 @@ def cut(video, songlist_path, out_dir="output", pad=0.0, min_duration=0.0,
             log(f"[{i}/{total}] {path.name} · 当前 {percent}% · 整体 {overall}%")
         try:
             log(f"[{i}/{total}] {path.name} {format_time(s)} ~ {format_time(e)}")
-            _, _, actual = cut_segment(video, path, s, e, pad, duration, spec=spec,
+            item_spec = volume_profile(spec, *row["cut"], volumes)
+            _, _, actual = cut_segment(video, path, s, e, pad, duration, spec=item_spec,
                                        overwrite=overwrite, progress=progress if not spec.copy else None)
             report.append(dict(row, actual=actual, skipped=False))
             log(f"[{i}/{total}] {path.name} · 实际时长 {format_time(actual)} · 整体 {i*100//total}%")

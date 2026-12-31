@@ -15,6 +15,8 @@ class Profile:
     extension: str
     args: tuple
     copy: bool = False
+    # 视频复制而音频调音时，保留关键帧到指定起点之间的原始时间戳。
+    source_time: bool = False
 
 
 def _custom(text):
@@ -108,9 +110,44 @@ def profile(config=None):
     return Profile(ext, tuple(v for pair in opts.items() for v in pair if v is not None))
 
 
+def volume_profile(spec, start, end, ranges):
+    """只调整与成品相交的第一条音轨，时间基与 command 的输入定位一致。"""
+    if not ranges or "-an" in spec.args:
+        return spec
+    copy_video = spec.copy or ("-c:v" in spec.args and spec.args[spec.args.index("-c:v")+1] == "copy")
+    origin = 0 if copy_video else start
+    terms = []
+    for a, b, percent in ranges:
+        a, b = a / 10, b / 10
+        if a >= end:
+            break
+        if b <= start:
+            continue
+        # 相邻区间共用同一条约 12.5 ms 的过渡，避免瞬间跳变。
+        up = "1" if a <= origin else f"clip((t-{a-origin:.3f})*80,0,1)"
+        down = "0" if b >= end else f"clip((t-{b-origin:.3f})*80,0,1)"
+        terms.append(f"{(percent-100)/100:+.2f}*({up}-{down})")
+    if not terms:
+        return spec
+    args = list(spec.args)
+    if spec.copy:
+        args += ["-c:a:0", "aac", "-b:a:0", "192k"]
+    elif args[args.index("-c:a")+1] == "copy":
+        args[args.index("-c:a")+1] = "aac"
+        args += ["-b:a", "192k"]
+    expr = "1" + "".join(terms)
+    args += ["-filter:a:0", f"asetnsamples=n=128:p=0,volume='{expr}':eval=frame"]
+    return Profile(spec.extension, tuple(args), spec.copy, source_time=copy_video)
+
+
 def command(video, dest, start, end, spec):
     cmd = ["ffmpeg", "-n", "-ss", f"{start:.3f}"]
-    if spec.copy:
+    if spec.source_time:
+        # 用源时间指定终点，否则音频会少掉关键帧提前量，导致开头或结尾无声。
+        streams = ["0"] if spec.copy else ["0:v:0", "-map", "0:a:0"]
+        cmd += ["-copyts", "-start_at_zero", "-noaccurate_seek", "-i", str(video),
+                "-to", f"{end:.3f}", "-map", *streams, *spec.args, "-avoid_negative_ts", "make_zero"]
+    elif spec.copy:
         cmd += ["-to", f"{end:.3f}", "-i", str(video), "-map", "0",
                 *spec.args, "-avoid_negative_ts", "make_zero"]
     else:

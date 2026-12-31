@@ -23,6 +23,7 @@ API 一览:
 """
 
 import hashlib
+import json
 import math
 import os
 import re
@@ -41,7 +42,7 @@ from fastapi.staticfiles import StaticFiles
 from amc import batch as batch_store, waveform
 from amc.transcript import LANGUAGES, Transcript
 from amc.cut import cut as do_cut, export_plan
-from amc.export import command, profile
+from amc.export import command, profile, volume_profile
 from amc.cut import parse_songlist, sanitize_filename, validate_cut_parameters, video_duration
 from amc.detect import (
     MERGE_GAP,
@@ -841,6 +842,49 @@ def _load_candidates_payload(video_arg="", review=False):
 
 # ---- 剪切 ----
 
+def _volume_ranges(rows):
+    """每项为 [起点, 终点, 百分比]。时间单位与波形一致，均为 0.1 秒。"""
+    if not isinstance(rows, list):
+        raise ValueError("音量区间格式错误")
+    last = 0
+    for row in rows:
+        if (not isinstance(row, list) or len(row) != 3 or any(type(n) is not int for n in row)
+                or not last <= row[0] < row[1] <= 2**31 - 1
+                or not 0 <= row[2] <= 200 or row[2] == 100):
+            raise ValueError("音量区间须按时间排列、互不重叠，音量为 0 至 200%")
+        last = row[1]
+    return rows
+
+
+def _read_volume(temp, source):
+    try:
+        data = json.loads((temp / "volume.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    if not isinstance(data, dict) or data.get("version") != 1:
+        raise ValueError("无法识别音量记录")
+    return _volume_ranges(data.get("ranges")) if data.get("source") == source else []
+
+
+@app.post("/api/volume")
+def api_volume(payload: dict):
+    video = _require_video(payload.get("video"))
+    source = _source_id(video)
+    if payload.get("source") != source:
+        raise HTTPException(409, "原视频已变化，请重新打开素材")
+    try:
+        rows = _volume_ranges(payload.get("ranges"))
+        temp = _session_paths(video)["temp"]
+        record = {"version": 1, "source": source, "ranges": rows}
+        with tempfile.TemporaryDirectory(dir=temp) as folder:
+            draft = Path(folder) / "volume.json"
+            draft.write_text(json.dumps(record), encoding="utf-8")
+            draft.replace(temp / "volume.json")
+    except (OSError, ValueError) as exc:
+        raise HTTPException(400, str(exc))
+    return {"ok": True}
+
+
 def _cut_request(payload, preview=False):
     video = _require_video(payload.get("video"))
     pad = payload.get("pad", 0.0)
@@ -871,13 +915,18 @@ def _cut_request(payload, preview=False):
             raise HTTPException(409, "清单内容已变化，请重新打开导出设置")
         snapshot = tuple((r["name"].strip(), parse_time(r["start_str"]), parse_time(r["end_str"])) for r in songs)
         spec = profile(payload.get("export"))
+        source = _source_id(video)
+        volumes = _read_volume(sess["temp"], source)
+        if "volume" in payload and payload["volume"] != {"source": source, "ranges": volumes}:
+            raise HTTPException(409, "素材或音量已变化，请重新打开素材后导出")
         plan = export_plan(video, snapshot, out_dir, duration, spec, pad, min_duration,
                            payload.get("selected_indices"))
     except (ValueError, OSError, OverflowError) as exc:
         raise HTTPException(400, str(exc))
     options = dict(video=video, songlist_path=sess["songs"], out_dir=out_dir, pad=pad,
                    min_duration=min_duration, overwrite=payload.get("overwrite", False),
-                   export=payload.get("export"), snapshot=snapshot, selected_indices=payload.get("selected_indices"))
+                   export=payload.get("export"), snapshot=snapshot, selected_indices=payload.get("selected_indices"),
+                   volumes=volumes)
     return options, spec, plan
 
 
@@ -888,7 +937,8 @@ def api_cut_preview(payload: dict):
         "file": row["out"].name, "path": str(row["out"]),
         "skip": row["filtered"] or (row["out"].exists() and not options["overwrite"]),
         "command": subprocess.list2cmdline(command(
-            options["video"], row["out"].parent / ".amc-TEMP" / row["out"].name, *row["cut"], spec))
+            options["video"], row["out"].parent / ".amc-TEMP" / row["out"].name, *row["cut"],
+            volume_profile(spec, *row["cut"], options["volumes"])))
     } for row in plan]}
 
 
@@ -939,9 +989,13 @@ def api_select_video(payload: dict):
                              and t["status"] == "running"), None)
     if batch_review is None:
         batch_review = batch_store.latest_mode(sess["temp"], source)
+    try:
+        volume = {"source": source, "ranges": _read_volume(sess["temp"], source)}
+    except (OSError, ValueError):
+        volume = {"source": source, "ranges": [], "error": "音量记录无法读取，已按原声试听，请核对后重新保存音量"}
     return {"video": video, "dir": str(_session_dir(video)),
             "temp": str(sess["temp"]), "result": str(sess["result"]),
-            "batch_review": batch_review}
+            "batch_review": batch_review, "volume": volume}
 
 
 # ---- 拖入定位：按文件名在本地磁盘找视频路径 ----

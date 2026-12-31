@@ -99,6 +99,9 @@ function apply(c) {
     mp3:'提取第一条音轨并编码为 MP3，不输出视频。',
     custom:'只填写输出参数。复制的轨道仍受关键帧或音频包边界限制。',
   }[editing];
+  if (window.waveEditor?.volume?.snapshot()?.ranges.length) {
+    ui('note').textContent += ' 有音量调整的片段将处理第一条音轨，复制模式下改用 AAC，视频仍复制。';
+  }
   invalidate();
 }
 function config() {
@@ -118,7 +121,7 @@ function options() {
   }
   const pad = ui('pad').valueAsNumber;
   if (!ui('pad').validity.valid || !Number.isFinite(pad)) throw Error('外扩须为非负秒数，最多一位小数');
-  return {songs, selected_indices:selection, export:config(), pad,
+  return {songs, selected_indices:selection, export:config(), pad, volume:window.waveEditor?.volume?.snapshot(),
     overwrite:ui('overwrite').checked, out_dir:ui('dir').value.trim()};
 }
 function open(single) {
@@ -168,6 +171,7 @@ async function check(store) {
     if (store && !name) throw Error('请填写预设名称');
     const opts = options();
     message('正在校验…');
+    await window.waveEditor?.volume?.flush();
     const result = await post('/api/cut/preview', {video:currentVideo, ...opts});
     if (token !== request) return;
     ui('commands').textContent = result.items.map(i =>
@@ -221,6 +225,7 @@ ui('submit').onclick = async () => {
     ui('submit').disabled = true;
     const token = ++request;
     message('校验设置并保存清单…');
+    await window.waveEditor?.volume?.flush();
     await post('/api/cut/preview', {video:currentVideo, ...opts});
     if (!dialog.open || token !== request || revision !== videoRevision) return;
     dialog.querySelector('.export-body').inert = true;

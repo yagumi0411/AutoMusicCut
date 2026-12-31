@@ -140,6 +140,8 @@
       <button id="mark-a" title="从播放位置开始新选区">起点 I</button>
       <button id="mark-b" title="在播放位置结束选区">终点 O</button>
       <button id="wave-add" disabled>＋ 清单</button>
+      <button id="wave-volume" aria-expanded="false" aria-controls="volume-lane" disabled>音量</button>
+      <button id="volume-song" hidden disabled title="调整当前选区的音量，不改变起止时间">整首调节</button>
       <button id="wave-retry" hidden>重试</button>
       <button id="wave-overview">概览</button>
       <button id="wave-out" title="缩小">−</button><button id="wave-in" title="放大">＋</button>
@@ -149,6 +151,11 @@
     <div id="wave-view">
       <canvas id="wave-data"></canvas>
       <canvas id="wave-overlay" aria-label="Shift 拖动划选，I 和 O 设起止，拖动播放指针填入清单时间"></canvas>
+    </div>
+    <div id="volume-lane" hidden role="group" aria-label="区间音量">
+      <canvas aria-hidden="true"></canvas>
+      <i id="volume-position"></i>
+      <div id="volume-labels"></div>
     </div>
   </section>
   <section class="panel" id="time-panel">
@@ -244,6 +251,7 @@
   <div class="modal-head"><strong>导出报告</strong><button id="report-close">关闭</button></div>
   <div class="export-body"><p id="report-summary"></p><div id="report-items"></div><p id="report-path"></p></div>
 </dialog>
+<script src="/static/volume.js"></script>
 <script src="/static/waveform.js"></script>
 <script src="/static/transcript.js"></script>
 <script>
@@ -327,7 +335,7 @@ document.addEventListener('keydown', event => {
   }
 });
 window.addEventListener('beforeunload', event => {
-  if (songsDirty) { event.preventDefault(); event.returnValue = ''; }
+  if (songsDirty || window.waveEditor?.volume?.dirty) { event.preventDefault(); event.returnValue = ''; }
 });
 
 function makeKeyboardAction(element, label) {
@@ -379,6 +387,8 @@ async function syncOutDir(video = currentVideo) {
 async function setVideo(path, reload = false) {
   const request = ++videoRequest;
   try {
+    const volume = window.waveEditor?.volume;
+    if (volume?.dirty) await volume.flush();
     if (path !== currentVideo && songsDirty && !(await saveSongs())) {
       throw new Error('当前清单保存失败，请修正后再切换视频');
     }
@@ -390,6 +400,7 @@ async function setVideo(path, reload = false) {
     if (request !== videoRequest) return false;
     const video = session.video || path;
     const changed = currentVideo !== video;
+    if (volume?.dirty) throw Error('音量正在保存，请稍后再切换视频');
     if ((changed || reload || !songsLoaded) && songsDirty) {
       throw new Error('清单有新的未保存修改，请保存后再次切换视频');
     }
@@ -412,7 +423,7 @@ async function setVideo(path, reload = false) {
       $('tbl-cand').querySelector('tbody').innerHTML = '';
       $('tbl-songs').querySelector('tbody').innerHTML = '';
       markSongsSaved();
-      window.waveEditor?.open(video);
+      window.waveEditor?.open(video, session.volume);
       await Promise.all([loadCandidates(video), loadSongs(video)]);
     }
     initPlayer();
