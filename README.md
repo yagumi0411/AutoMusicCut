@@ -56,7 +56,23 @@ pip install -r requirements.txt
 .venv\Scripts\python.exe app.py
 ```
 
-浏览器打开 http://localhost:8765 ，在页面里完成全部流程：
+默认地址为 http://localhost:8765 。**关闭网页后服务和后台任务仍会运行。**
+
+| Windows 操作 | 效果 |
+| --- | --- |
+| 双击 `start.bat` | 启动服务。已运行时直接重新打开原页面，无需记住端口 |
+| 双击 `status.bat` | 查看当前服务的地址和 PID，不打开网页 |
+| 双击 `stop.bat` | 停止当前目录的服务并释放端口。请先等待分析、转写和导出任务完成 |
+
+也可以在原启动窗口按 Ctrl+C 停止，或用上面的 Python 命令加 `--status`、`--stop`。
+每个项目目录只运行一个实例。要换端口，先停止，再在 PowerShell 运行
+`./start.bat --port 9000`。若端口被其他程序占用，可用 `./start.bat --port 0` 自动选择空闲端口。
+换端口后浏览器会使用独立的本地布局设置。
+
+服务通过 `.amc-runtime/` 下的文件锁和运行记录识别实例。锁文件会保留，异常退出后再次查询或启动
+会清理失效记录。运行时请勿手动删除该目录。升级前启动的旧服务需先在原窗口按 Ctrl+C 退出一次。
+
+在页面里完成全部流程：
 
 1. **选视频**。浏览文件支持盘符、输入目录和按文件名筛选，已有视频时从它的父目录开始。
    也可以直接拖入单个视频。若浏览器隐藏绝对路径且常用目录无法匹配文件名、大小和修改时间，
@@ -278,7 +294,9 @@ AutoMusicCut/
 │   ├── test_export.js        勾选、导出配置及计数测试
 │   └── test_frontend.js      前端状态与异步回归测试
 ├── docs/recognition-plan.md  歌名识别优化实现记录
-└── start.bat           Windows 一键启动
+├── start.bat           Windows 启动或重新打开页面
+├── status.bat          查询服务地址和 PID
+└── stop.bat            停止当前目录的服务
 ```
 
 测试：

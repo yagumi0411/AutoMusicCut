@@ -883,16 +883,6 @@ def index():
 
 
 if __name__ == "__main__":
-    import argparse
-    import webbrowser
+    from amc.runtime import main
 
-    parser = argparse.ArgumentParser(description="AutoMusicCut Web 服务")
-    parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
-    args = parser.parse_args()
-
-    import uvicorn
-    if not args.no_browser:
-        threading.Timer(1.2, lambda: webbrowser.open(
-            f"http://localhost:{args.port}")).start()
-    uvicorn.run(app, host="127.0.0.1", port=args.port)
+    raise SystemExit(main(app, ROOT / ".amc-runtime"))

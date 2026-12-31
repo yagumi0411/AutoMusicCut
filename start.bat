@@ -7,5 +7,10 @@ if not exist ".venv\Scripts\python.exe" (
     exit /b 1
 )
 
-".venv\Scripts\python.exe" app.py
-pause
+echo [AutoMusicCut] Closing the browser keeps the server running.
+echo Use status.bat to find the URL, or stop.bat to shut down.
+".venv\Scripts\python.exe" app.py %*
+if errorlevel 1 (
+    pause
+    exit /b 1
+)
