@@ -362,6 +362,18 @@ async function apiRequest(url, options) {
   let data;
   try { data = await response.json(); }
   catch (_) { throw new Error(`服务返回无效响应（HTTP ${response.status}）`); }
+  if (response.status === 428 && data.detail?.models && options?.body) {
+    const payload = JSON.parse(options.body);
+    const files = Object.entries(data.detail.models);
+    const list = files.map(([name, bytes]) => name + '  ' + fmtSize(bytes)).join('\n');
+    const total = files.reduce((sum, [, bytes]) => sum + bytes, 0);
+    if (payload.download_models) throw new Error('模型准备失败，请运行环境修复。');
+    if (!confirm('首次使用需要下载以下模型，合计 ' + fmtSize(total) + '。\n\n' + list +
+                 '\n\n模型将保存在本机，后续可复用。下载并继续吗？')) {
+      throw new Error('已取消下载，未启动任务');
+    }
+    return apiRequest(url, {...options, body: JSON.stringify({...payload, download_models:true})});
+  }
   if (!response.ok) {
     const detail = Array.isArray(data.detail) ? data.detail.map(item => item.msg).join('；') : data.detail;
     throw new Error(detail || `请求失败（HTTP ${response.status}）`);

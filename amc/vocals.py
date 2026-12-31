@@ -9,10 +9,13 @@ import numpy as np
 import soundfile as sf
 from scipy.signal import resample_poly
 
+from . import portable
+
 MODEL_SIGNATURE = "955717e8"
 MODEL_FILE = "955717e8-8726e21a.th"
 MODEL_URL = "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/" + MODEL_FILE
-MODEL_DIR = Path(__file__).resolve().parent.parent / "pretrained_models" / "Demucs"
+MODEL_DIR = (portable.HOME / "models" if portable.HOME else
+             Path(__file__).resolve().parent.parent / "pretrained_models") / "Demucs"
 SEPARATION_BLOCK_SEC = 60
 CONTEXT_SEC = 1
 
@@ -26,6 +29,8 @@ def ensure_separator(progress_cb=None):
     if _MODEL is None:
         from demucs.pretrained import get_model
 
+        if portable.HOME:
+            portable.ensure_model("Demucs", progress_cb or print)
         MODEL_DIR.mkdir(parents=True, exist_ok=True)
         checkpoint = MODEL_DIR / MODEL_FILE
         if not checkpoint.exists():

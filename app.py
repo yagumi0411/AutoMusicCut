@@ -39,7 +39,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from amc import batch as batch_store, waveform
+from amc import batch as batch_store, portable, waveform
 from amc.transcript import LANGUAGES, Transcript
 from amc.cut import cut as do_cut, export_plan
 from amc.export import command, profile, volume_profile
@@ -56,12 +56,13 @@ from amc.detect import (
 from amc.recognize import recognize_segment, transcribe_segment
 from amc.timefmt import end_in_range, format_time, parse_time, segment_duration
 
-ROOT = Path(__file__).resolve().parent
+APP_DIR = Path(__file__).resolve().parent
+ROOT = portable.HOME or APP_DIR
 VIDEO_EXTS = {".mp4", ".flv", ".mkv", ".ts", ".mov", ".avi", ".wmv", ".m4v", ".webm"}
 PLAYABLE_EXTS = {".mp4", ".m4v", ".webm"}  # 浏览器内嵌播放支持的容器
 
 app = FastAPI(title="AutoMusicCut")
-app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
+app.mount("/static", StaticFiles(directory=APP_DIR / "static"), name="static")
 
 # ---- 任务表: task_id -> {status, message, result, error} ----
 TASKS = {}
@@ -592,11 +593,18 @@ def api_songs_save(payload: dict):
 
 # ---- 歌名识别 ----
 
+def _confirm_models(payload, vocals=True):
+    missing = portable.missing_models(vocals)
+    if missing and payload.get("download_models") is not True:
+        raise HTTPException(428, {"models": missing})
+
+
 @app.post("/api/recognize")
 def api_recognize(payload: dict):
     """识别一个时间段 [start, end) 的歌名候选（后台任务）。"""
     video = _require_video(payload.get("video"))
     start, end = _segment_payload(payload, video)
+    _confirm_models(payload)
     task_id = _new_task("单段识别")
     log = _task_progress(task_id)
     lang = payload.get("lang", "auto")
@@ -604,6 +612,7 @@ def api_recognize(payload: dict):
 
     def run():
         log(f"正在识别 {payload.get('name', '')} ({format_time(start)} ~ {format_time(end)})...")
+        portable.prepare_models(log)
         return recognize_segment(video, start, end, lang=lang,
                                  use_netease=payload.get("use_netease") is True,
                                  work_dir=str(sess["temp"]), progress_cb=log)
@@ -641,12 +650,15 @@ def start_transcript(payload: dict):
             return {"task_id": None}
         if _transcript_jobs:
             raise HTTPException(409, "已有原声转写任务，请等待完成")
+        _confirm_models(payload, vocals=False)
         task_id = _new_task("全文转写")
         _transcript_jobs[item.folder] = task_id
 
     def run():
         try:
-            item.run(_task_progress(task_id))
+            log = _task_progress(task_id)
+            portable.prepare_models(log, vocals=False)
+            item.run(log)
         finally:
             with _transcript_lock:
                 _transcript_jobs.pop(item.folder, None)
@@ -660,6 +672,7 @@ def api_transcribe(payload: dict):
     """仅转写候选段，供用户复制歌词自行搜索。"""
     video = _require_video(payload.get("video"))
     start, end = _segment_payload(payload, video)
+    _confirm_models(payload)
     task_id = _new_task("候选转写")
     log = _task_progress(task_id)
     sess = _session_paths(video)
@@ -668,6 +681,7 @@ def api_transcribe(payload: dict):
     def run():
         log(f"正在转写 {format_time(start)} ~ {format_time(end)}...")
         segments = []
+        portable.prepare_models(log)
         texts = transcribe_segment(video, start, end, lang=lang, segments=segments,
                                    work_dir=str(sess["temp"]), progress_cb=log)
         return {"transcript": "\n\n".join(texts), "window_count": len(segments), "segments": segments}
@@ -784,6 +798,7 @@ def api_recognize_all(payload: dict):
         raise HTTPException(400, "候选编号和时间重复，请检查候选清单")
     sess = _session_paths(video)
     path = batch_store.path_for(sess["temp"], *scope)
+    _confirm_models(payload)
     task_id, started, retained = _start_batch(
         scope, path, clips, lang, use_netease, payload, all_candidates)
     if retained is None:
@@ -799,6 +814,8 @@ def api_recognize_all(payload: dict):
     def run():
         results = dict(zip(_clip_keys(retained), retained))
         summaries = list(retained)
+        if len(results) < len(clips):
+            portable.prepare_models(progress)
         for key, c in zip(clips, cands):
             if key in results:
                 continue
@@ -1122,7 +1139,7 @@ def _is_within_work(target):
 def index():
     # no-cache 确保每次打开都拉到最新版 HTML（否则浏览器缓存旧页，
     # 导致新功能按钮（如识别、全部识别）看不到）
-    return FileResponse(ROOT / "static" / "index.html",
+    return FileResponse(APP_DIR / "static" / "index.html",
                         headers={"Cache-Control": "no-cache"})
 
 

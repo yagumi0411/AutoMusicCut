@@ -36,6 +36,8 @@ from pathlib import Path
 
 import httpx
 
+from . import portable
+
 ASR_MODEL = "iic/SenseVoiceSmall"
 LRCLIB_API = "https://lrclib.net/api/search"
 GENIUS_API = "https://api.genius.com/search"
@@ -72,15 +74,20 @@ def ensure_asr():
     """懒加载 SenseVoiceSmall 模型（单例，多段复用）。
 
     双重检查加锁：/api/recognize 与 /api/recognize-all 可能并发进入，
-    无锁时两个线程都会各自 AutoModel(...) 一次，白白多占约 230MB 内存。
+    无锁时两个线程会各自加载一次完整模型。
     """
     global _SENSEVOICE
     if _SENSEVOICE is None:
         with _SENSEVOICE_LOCK:
             if _SENSEVOICE is None:
                 from funasr import AutoModel  # 延迟导入，避免拖慢启动
+                model = ASR_MODEL
+                if portable.HOME:
+                    # 启动器将 cwd 固定在便携目录。SentencePiece 的 Windows 文件接口
+                    # 无法可靠处理中文绝对路径，因此传入纯 ASCII 的相对路径。
+                    model = os.path.relpath(portable.ensure_model("SenseVoiceSmall"))
                 _SENSEVOICE = AutoModel(
-                    model=ASR_MODEL,
+                    model=model,
                     model_revision="master",
                     trust_remote_code=False,
                     disable_update=True,

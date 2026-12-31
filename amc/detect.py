@@ -23,6 +23,7 @@ from pathlib import Path
 
 import numpy as np
 
+from . import portable
 from .timefmt import format_time, segment_duration
 
 # ---- 检测参数（用真实数据标定，可用 CLI 覆盖）----
@@ -31,7 +32,7 @@ WIN_HOP_SEC = 10.0        # 滑窗步长（秒）
 WIN_THRESH = 0.5          # 窗内 singing 平均概率阈值
 WIN_FRAC_MIN = 0.08       # 窗内 singing 压过 speech 与 music 的帧占比下限
 MERGE_GAP = 30.0          # 相邻唱歌窗间隔小于该值（秒）时合并
-DEFAULT_MODEL_DIR = "pretrained_models/FireRedVAD/AED"
+DEFAULT_MODEL_DIR = str(portable.HOME / "models/FireRedVAD/AED") if portable.HOME else "pretrained_models/FireRedVAD/AED"
 HF_REPO = "FireRedTeam/FireRedVAD"
 
 _FFMPEG_HINT = (
@@ -69,6 +70,8 @@ def run_cmd(cmd, progress_cb=None):
 def ensure_model(model_dir=DEFAULT_MODEL_DIR):
     """检查 AED 模型文件，缺失时自动从 Hugging Face 下载。"""
     model_dir = Path(model_dir)
+    if portable.HOME and model_dir == Path(DEFAULT_MODEL_DIR):
+        return portable.ensure_model("FireRedVAD/AED")
     if not (model_dir / "model.pth.tar").exists() or \
        not (model_dir / "cmvn.ark").exists():
         print(f"首次使用：从 Hugging Face 下载 FireRedVAD AED 模型到 {model_dir}")
