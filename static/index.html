@@ -144,6 +144,7 @@
       <button id="wave-volume" aria-expanded="false" aria-controls="volume-lane" disabled>音量</button>
       <button id="volume-song" hidden disabled title="调整当前选区的音量，不改变起止时间">整首调节</button>
       <button id="wave-retry" hidden>重试</button>
+      <button id="wave-zones" aria-pressed="true" title="蓝色为讲话，绿色为演唱，紫色为音乐。分析后显示，未确定处留空">声音分区</button>
       <button id="wave-overview">概览</button>
       <button id="wave-out" title="缩小">−</button><button id="wave-in" title="放大">＋</button>
       <button id="wave-focus">定位选区</button>
@@ -1199,7 +1200,10 @@ $('btn-analyze').onclick = async () => {
     body: JSON.stringify({video, review:$('review-mode').checked}),
   });
   await pollTask(r.task_id, () => {
-    if (video === currentVideo && revision === videoRevision) return loadCandidates(video);
+    if (video === currentVideo && revision === videoRevision) {
+      window.waveEditor?.refreshZones();
+      return loadCandidates(video);
+    }
   });
 };
 

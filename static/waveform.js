@@ -25,8 +25,33 @@ function hit(x, y, a, b, pos) {
   }
   return Math.abs(x - pos) <= 7 ? 'play' : 'pan';
 }
+// 按画布实际比例合并不足 2 像素的区间，不改原始数据，放大时可立即恢复。
+function visibleZones(data, size, width) {
+  const limit = Math.ceil(2 * size / width);
+  if (data.zoneLimit === limit) return data.visibleZones;
+  const runs = data.zones, result = [];
+  let start = runs[0]?.[0];
+  for (let i = 0; i < runs.length; i++) {
+    const [, end, kind] = runs[i], prev = result.at(-1), next = runs[i+1];
+    if (prev && prev[2] === kind) {
+      prev[1] = end;
+    } else if (end - start < limit && (prev || next)) {
+      if (prev && (!next || prev[2] === next[2] || prev[1]-prev[0] >= next[1]-next[0])) {
+        prev[1] = end;
+      } else {
+        continue; // 保留起点，让下一段覆盖当前短段。
+      }
+    } else {
+      result.push([start, end, kind]);
+    }
+    start = end;
+  }
+  data.zoneLimit = limit;
+  data.visibleZones = result;
+  return result;
+}
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = {zoomView, toTick, crossing, clipRange, hit};
+  module.exports = {zoomView, toTick, crossing, clipRange, hit, visibleZones};
   return;
 }
 
@@ -38,6 +63,9 @@ let selected = null, cancel = null, frame = 0, timer = 0, pending = null;
 let selecting = false, dropCell = null;
 const candidates = new Map(), past = [], future = [];
 const layers = [overview, el('wave-data')];
+const zoneColors = ['', '#579dff', '#36d399', '#a78bfa'];
+let showZones = true;
+try { showZones = localStorage.getItem('amc_wave_zones') !== 'off'; } catch {}
 const volume = createVolumeEditor({
   player, surface, color, gesture, status, record, focus,
   getView: () => ({left, span, total, ready, selected:valid(selected) ? range(selected) : null}),
@@ -104,6 +132,15 @@ async function prepare() {
     }
   } catch (err) {
     if (token === generation) status('波形不可用 · ' + err.message, true);
+  }
+}
+
+// 检测完成后只刷新两个波形图层，保留视区、选区和编辑历史。
+function refreshZones() {
+  for (const canvas of layers) {
+    canvas.request?.abort();
+    canvas.data = null;
+    fetchLayer(canvas);
   }
 }
 
@@ -183,6 +220,16 @@ function paint(canvas) {
       const gain = j < ranges.length && tick >= ranges[j][0] ? ranges[j][2] / 100 : 1;
       const low = clamp(data.peaks[i]*gain,-32768,32767), high = clamp(data.peaks[i+1]*gain,-32768,32767);
       ctx.fillRect(Math.floor(x), mid-high*scale, Math.ceil(dx), Math.max(1,(high-low)*scale));
+    }
+    if (showZones && data.zones) {
+      const height = all ? 3 : 4;
+      for (const [start, end, kind] of visibleZones(data, size, w)) {
+        if (!kind) continue;
+        const a = Math.round((start-offset)*w/size), b = Math.round((end-offset)*w/size);
+        if (b <= 0 || a >= w || b <= a) continue;
+        ctx.fillStyle = zoneColors[kind];
+        ctx.fillRect(a, h-height, b-a, height);
+      }
     }
   }
   if (all) {
@@ -616,6 +663,14 @@ function init() {
   el('wave-in').onclick = () => zoom(.68);
   el('wave-focus').onclick = focus;
   el('wave-clock').onclick = () => view(player.currentTime * 10 - span / 2);
+  const zones = el('wave-zones');
+  zones.setAttribute('aria-pressed', String(showZones));
+  zones.onclick = () => {
+    showZones = !showZones;
+    zones.setAttribute('aria-pressed', String(showZones));
+    try { localStorage.setItem('amc_wave_zones', showZones ? 'on' : 'off'); } catch {}
+    layers.forEach(paint);
+  };
   el('wave-overview').onclick = () => { overview.hidden = !overview.hidden; draw(); };
   el('wave-add').onclick = el('wave-append').onclick = () => append(selected);
   el('wave-select').onclick = () => {
@@ -690,7 +745,7 @@ function init() {
   new ResizeObserver(() => { cancel?.(); draw(); resume(); }).observe(detail);
   new MutationObserver(draw).observe(document.body, {attributes: true, attributeFilter: ['class']});
 }
-window.waveEditor = {init, open, volume, candidate, resetCandidateRows, select, bindSong, added, remove,
+window.waveEditor = {init, open, volume, refreshZones, candidate, resetCandidateRows, select, bindSong, added, remove,
   locate(seconds) {
     if (!cancel) view(Math.round(seconds * 10 - span * .25));
   },

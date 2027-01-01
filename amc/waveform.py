@@ -1,4 +1,4 @@
-"""原始混合音轨的分块峰值缓存。仅传递视区内的 min/max 对。"""
+"""原始混合音轨的分块峰值缓存与可选的声音分区。"""
 
 import json
 import math
@@ -96,6 +96,26 @@ def prepare(work, video, log, wanted=lambda: True):
         return data
 
 
+def _sound_zones(work, data, start, end):
+    """按视区读取分类，返回以 0.1 秒为单位的连续区间。旧缓存没有色条。"""
+    path = Path(work) / (data["source"] + ".zones-v1.bin")
+    first, last = math.floor(start * 10), math.ceil(end * 10)
+    try:
+        with path.open("rb") as f:
+            # AED 末帧与 WAV 时长可能相差一个采样窗口。
+            if abs(f.seek(0, 2) - data["duration"] * 10) > 2:
+                return []
+            f.seek(first)
+            zones = np.frombuffer(f.read(last - first), dtype=np.uint8)
+    except OSError:
+        return []
+    if not zones.size or zones.max() > 3:
+        return []
+    # 保留真实边界与未确定的间隔。请求会预取并超采样，实际像素宽度由画布决定。
+    edges = np.r_[0, np.flatnonzero(np.diff(zones)) + 1, len(zones)].tolist()
+    return [[first + i, first + j, int(zones[i])] for i, j in zip(edges, edges[1:])]
+
+
 def read_range(work, video, start, end, width):
     data = metadata(work, video)
     if not data:
@@ -120,4 +140,5 @@ def read_range(work, video, start, end, width):
         peaks = np.column_stack((np.minimum.reduceat(peaks[:, 0], indices),
                                  np.maximum.reduceat(peaks[:, 1], indices)))
     return {"start": first * step / RATE, "step": step * stride / RATE,
-            "peaks": peaks.ravel().tolist()}
+            "peaks": peaks.ravel().tolist(),
+            "zones": _sound_zones(work, data, start, end)}
