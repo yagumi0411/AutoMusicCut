@@ -16,7 +16,7 @@ DIST = ROOT / "dist"
 EMBED = CACHE / "python-3.10.11-embed-amd64.zip"
 TORCH = CACHE / "torch-2.11.0+cpu-cp310-cp310-win_amd64.whl"
 RUNTIME = DIST / "Runtime-Python-CPU-v1.zip"
-VERSION = "1.0.0-beta.2"
+VERSION = "1.0.0-beta.3"
 REPO = "https://github.com/yagumi0411/AutoMusicCut"
 LOCK = SCRIPTS / "requirements-portable.txt"
 EXTRA_LICENSES = {
@@ -199,6 +199,7 @@ def release():
                 or "torch/lib/torch_cuda.dll" in deps.namelist()):
             raise ValueError("依赖包与发布清单不匹配，请使用 -RebuildRuntime 重建。")
     ffmpeg = "ffmpeg-9.0.2-essentials_build.zip"
+    compact = "ffmpeg-9.0.2-essentials_build.7z"
     soundfile = "soundfile-0.14.0-py2.py3-none-win_amd64.whl"
     update = DIST / "AutoMusicCut-Update.zip"
     bundle = DIST / f"AutoMusicCut-v{VERSION}-Windows-x64.zip"
@@ -215,6 +216,15 @@ def release():
         "ffmpeg": {"name": ffmpeg, "size": 114768076,
                    "sha256": "60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba",
                    "url": f"https://www.gyan.dev/ffmpeg/builds/packages/{ffmpeg}"},
+        "ffmpeg_7z": {"name": compact, "size": 35430500,
+                      "sha256": "4705843ccaaf54257c16ad90f3e952ece33c17df964ecf7bfdbb0f49c7171077",
+                      "url": f"https://www.gyan.dev/ffmpeg/builds/packages/{compact}"},
+        # 两种压缩包的三个文件逐字节相同，沿用已有 ZIP 的部署目录。
+        "ffmpeg_files": {
+            "bin/ffmpeg.exe": "3256173f3f8bffd7df12227c68adf68025edb1832273a9530688a7bb1ed8edec",
+            "bin/ffprobe.exe": "f0d36ecbbdd3bcfac3efa078c96c7271c2e68b3810595552ac3b7f17e9a65c52",
+            "LICENSE": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
+        },
     }
     modules = "__init__ batch cut detect export portable recognize runtime timefmt transcript vocals waveform"
     page = (ROOT / "static/index.html").read_text("utf-8")
@@ -250,7 +260,7 @@ def release():
         for label, arg in [("启动歌切工具", ""), ("停止服务", "--stop"), ("查看状态", "--status"),
                            ("检查更新", "--update"), ("环境修复", "--repair")]:
             cmd = ('@echo off\r\nsetlocal\r\ncd /d "%~dp0" || exit /b 1\r\n'
-                   'chcp 65001 >nul\r\n'
+                   'chcp 65001 >nul\r\ntitle AutoMusicCut - Windows x64 CPU\r\n'
                    f'"runtime\\python\\python.exe" -B -X utf8 -u "runtime\\launcher.py" {arg} %*\r\n'
                    'set "result=%errorlevel%"\r\n'
                    + ('pause\r\n' if arg else 'if not "%result%"=="0" pause\r\n')

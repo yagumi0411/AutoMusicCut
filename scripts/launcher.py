@@ -96,6 +96,16 @@ def activate(stage, target):
     return old
 
 
+def deployment_log(message):
+    # 真实终端原地刷新进度，重定向输出仍保留逐行日志。
+    if sys.stdout.isatty() and "MiB/s" in message and "%" in message:
+        pct, detail = message.split("%", 1)
+        percent = pct.rsplit(maxsplit=1)[-1]
+        print(f"\r         {percent:>3}%  {detail.strip():<38}", end="\n" if percent == "100" else "", flush=True)
+    else:
+        print(f"         {message}", flush=True)
+
+
 def component(kind, spec, repair):
     folder = ROOT / "runtime" / (kind + "-" + spec["sha256"][:12])
     marker = folder / ".ready"
@@ -108,8 +118,8 @@ def component(kind, spec, repair):
         if not portable.valid(archive, spec["size"], spec["sha256"]):
             raise RuntimeError(f"{archive.name} 校验失败，请移出 packages 目录后重试。")
     else:
-        portable.download(archive, spec["url"], spec["size"], spec["sha256"])
-    print("正在解压", archive.name, flush=True)
+        portable.download(archive, spec["url"], spec["size"], spec["sha256"], log=deployment_log)
+    deployment_log(f"正在解压 {archive.name}")
     if folder.is_dir() and not folder.is_symlink():
         extract(archive, folder, kind == "ffmpeg", repair=True)
         marker.write_text(spec["sha256"], "ascii")
@@ -125,17 +135,169 @@ def component(kind, spec, repair):
     return folder
 
 
-def prepare(repair=False):
+def path_tools(name):
+    # 只信任 PATH 中显式配置的绝对目录，不在启动包根目录搜索可执行文件。
+    for entry in dict.fromkeys(os.get_exec_path()):
+        folder = Path(entry.strip('"'))
+        if folder.is_absolute() and folder != ROOT and (folder / name).is_file():
+            yield folder / name
+
+
+def probe(tool, option):
+    return subprocess.run([str(tool), "-hide_banner", option], timeout=6, check=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          encoding="utf-8", errors="replace").stdout
+
+
+def capabilities(tool, option):
+    names = set()
+    for line in probe(tool, option).splitlines():
+        parts = line.split()
+        if len(parts) > 1:
+            names.update(parts[1].split(","))
+    return names
+
+
+def system_ffmpeg():
+    # 同目录配对，避免混用多个发行版。只接受能覆盖现有转码、音量和抽轨功能的构建。
+    required = {
+        "-encoders": {"libx264", "libx265", "aac", "libmp3lame", "pcm_s16le"},
+        "-decoders": {"h264", "hevc", "aac", "pcm_s16le"},
+        "-filters": {"volume", "asetnsamples", "aresample"},
+        "-muxers": {"mp4", "ipod", "mp3", "wav"},
+        "-demuxers": {"mov", "matroska", "flv", "wav"},
+    }
+    for exe in path_tools("ffmpeg.exe"):
+        ffprobe = exe.with_name("ffprobe.exe")
+        if not ffprobe.is_file():
+            continue
+        try:
+            if not probe(ffprobe, "-version").startswith("ffprobe version "):
+                continue
+            if not required["-demuxers"] <= capabilities(ffprobe, "-demuxers"):
+                continue
+            if all(needed <= capabilities(exe, option) for option, needed in required.items()):
+                return exe.parent
+        except (OSError, subprocess.SubprocessError):
+            continue
+
+
+def seven_tool():
+    tar = Path(os.environ["SystemRoot"]) / "System32/tar.exe"
+    if tar.is_file():
+        try:
+            version = subprocess.check_output(
+                [str(tar), "--version"], stderr=subprocess.DEVNULL, timeout=5)
+            if b"bsdtar" in version and b"liblzma" in version:
+                return tar
+        except (OSError, subprocess.SubprocessError):
+            pass
+    installed = Path(os.environ["ProgramFiles"]) / "7-Zip/7z.exe"
+    for tool in (installed, *path_tools("7z.exe"), *path_tools("7za.exe")):
+        if tool.is_file():
+            try:
+                if b"7z" in subprocess.check_output([str(tool), "i"], stderr=subprocess.DEVNULL, timeout=5):
+                    return tool
+            except (OSError, subprocess.SubprocessError):
+                continue
+
+
+def extract_seven(tool, archive, stage, names):
+    prefix = archive.stem
+    members = [f"{prefix}/{name}" for name in names]
+    if tool.name.lower() == "tar.exe":
+        args = ["-xf", str(archive), "-C", str(stage), "--strip-components", "1", *members]
+    else:
+        args = ["x", str(archive), f"-o{stage}", "-y", *(str(Path(m)) for m in members)]
+    subprocess.run([str(tool), *args], check=True, timeout=180, capture_output=True)
+    return stage if tool.name.lower() == "tar.exe" else stage / prefix
+
+
+def prepare_ffmpeg(meta, repair):
+    spec = meta["ffmpeg"]
+    if "ffmpeg_files" not in meta:  # 回滚到旧 app/ 时仍可使用 ZIP。
+        return component("ffmpeg", spec, repair) / "bin"
+    files = meta["ffmpeg_files"]
+    folder = ROOT / "runtime" / ("ffmpeg-" + spec["sha256"][:12])
+    marker = folder / ".ready"
+
+    def matches(base):
+        return all((base / name).is_file() and portable.sha256(base / name) == digest
+                   for name, digest in files.items())
+
+    if marker.is_file() and marker.read_bytes() == spec["sha256"].encode("ascii") and matches(folder):
+        deployment_log("已校验便携版 FFmpeg 和 FFprobe")
+        return folder / "bin"
+    if not (repair and folder.exists()):
+        local = system_ffmpeg()
+        if local:
+            deployment_log("本机 FFmpeg 和 FFprobe 功能检查通过，跳过下载")
+            return local
+
+    tool = seven_tool()
+    compact = meta["ffmpeg_7z"]
+    choices = [compact, spec] if tool else [spec]
+    # 已有可用的离线包排在联网下载之前，包括旧版 packages 内的 ZIP。
+    def priority(item):
+        path = PACKAGES / item["name"]
+        if path.is_file():
+            return 0
+        return 1 if path.with_name(path.name + ".part").is_file() else 2
+
+    choices.sort(key=priority)
+    if not tool and not (PACKAGES / spec["name"]).is_file():
+        deployment_log("未检测到可用的 7z 解压工具，将使用 ZIP。")
+    for item in choices:
+        archive = PACKAGES / item["name"]
+        try:
+            if archive.is_file():
+                if not portable.valid(archive, item["size"], item["sha256"]):
+                    raise RuntimeError(f"{archive.name} 校验失败，请移出 packages 后重试。")
+            else:
+                portable.download(archive, item["url"], item["size"], item["sha256"], log=deployment_log)
+            deployment_log(f"正在解压 {archive.name}")
+            with tempfile.TemporaryDirectory(dir=STATE) as tmp:
+                stage = Path(tmp) / "ready"
+                stage.mkdir()
+                if item is compact:
+                    stage = extract_seven(tool, archive, stage, files)
+                else:
+                    extract(archive, stage, ffmpeg=True)
+                if not matches(stage):
+                    raise RuntimeError("FFmpeg 解压后的文件未通过 SHA256 校验")
+                (stage / ".ready").write_text(spec["sha256"], "ascii")
+                activate(stage, folder)
+                return folder / "bin"
+        except (OSError, RuntimeError, subprocess.SubprocessError, zipfile.BadZipFile) as exc:
+            if item is choices[-1]:
+                raise
+            deployment_log(f"{archive.name} 不可用，改用 {choices[-1]['name']}。{exc}")
+
+
+def prepare(repair=False, quiet=False):
     meta = json.loads((APP / "version.json").read_text("utf-8"))
     if meta["launcher"] != LAUNCHER_VERSION:
         raise RuntimeError("请从 Release 下载新版便携启动包。")
-    print("AutoMusicCut", meta["version"], "Windows x64 CPU", flush=True)
+
+    def step(text):
+        if not quiet:
+            print(text, flush=True)
+
+    step("=" * 58)
+    step(f"  AutoMusicCut  {meta['version']}     |     Windows x64  ·  CPU")
+    step("=" * 58)
+    step("  [1/4]  Python 运行环境")
     deps = component("deps", meta["deps"], repair)
     # 该 PyPI wheel 可直接解压，保留包内原始 DLL、许可与 RECORD。
+    step("  [2/4]  SoundFile 音频组件")
     soundfile = component("soundfile", meta["soundfile"], repair)
-    ffmpeg = component("ffmpeg", meta["ffmpeg"], repair) / "bin"
     sys.path[1:1] = [str(soundfile), str(deps)]
+    if quiet:
+        return
+    step("  [3/4]  FFmpeg 媒体工具")
+    ffmpeg = prepare_ffmpeg(meta, repair)
     os.environ["PATH"] = str(ffmpeg) + os.pathsep + os.environ.get("PATH", "")
+    step("  [4/4]  FireRedVAD 演唱检测模型")
     portable.ensure_model("FireRedVAD/AED")
     if repair:
         for name in ("SenseVoiceSmall", "Demucs"):
@@ -228,7 +390,7 @@ def main():
                 return
             if not owner and not (STATE / "server.json").exists():
                 raise RuntimeError("服务正在启动或退出，请稍后重试。")
-            prepare()
+            prepare(quiet=not owner)
         runpy.run_path(str(APP / "app.py"), run_name="__main__")
 
 

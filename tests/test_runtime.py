@@ -7,6 +7,9 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+from amc.runtime import _bind
 
 
 class RuntimeTests(unittest.TestCase):
@@ -57,3 +60,23 @@ class RuntimeTests(unittest.TestCase):
             self.assertFalse(self.state.exists())
             with socket.create_connection(other.getsockname(), timeout=2):
                 pass
+
+    def test_default_busy_saved_and_explicit_ports(self):
+        saved = self.state.with_name("last-port")
+        saved.write_text("broken", "ascii")
+        with socket.socket() as other, socket.socket() as service:
+            other.bind(("127.0.0.1", 0))
+            other.listen()
+            busy = other.getsockname()[1]
+            with patch("amc.runtime.DEFAULT_PORT", busy):
+                self.assertTrue(_bind(service, None, saved))
+                chosen = service.getsockname()[1]
+                self.assertNotIn(chosen, (0, busy))
+                saved.write_text(str(chosen), "ascii")
+                with socket.socket() as explicit:
+                    self.assertFalse(_bind(explicit, busy, saved))
+            with socket.create_connection(other.getsockname(), timeout=2):
+                pass
+        with socket.socket() as restart:
+            self.assertTrue(_bind(restart, None, saved))
+            self.assertEqual(restart.getsockname(), ("127.0.0.1", chosen))

@@ -1,14 +1,41 @@
 """本地 Web 服务的单实例启动、查询和停止。"""
 
 import argparse
+import errno
 import json
 import os
+import socket
 import threading
 import time
 import uuid
 import webbrowser
 
 import uvicorn
+
+DEFAULT_PORT = 8765
+
+
+def _bind(sock, port, saved):
+    # 保持套接字直到交给 Uvicorn，避免先探测后释放的抢占窗口。
+    preferred = DEFAULT_PORT if port is None else port
+    if port is None:
+        try:
+            previous = int(saved.read_text("ascii"))
+            if 1024 <= previous <= 65535:
+                preferred = previous
+        except (OSError, ValueError):
+            pass
+    try:
+        sock.bind(("127.0.0.1", preferred))
+    except OSError as exc:
+        if exc.errno not in (errno.EADDRINUSE, errno.EACCES):
+            raise
+        if port is not None:
+            print(f"  [启动失败] 指定端口 {port} 不可用，请关闭占用程序或使用 --port 0。")
+            return False
+        sock.bind(("127.0.0.1", 0))
+        print(f"  [提示] 端口 {preferred} 不可用，已切换到 {sock.getsockname()[1]}。")
+    return True
 
 
 def _try_lock(handle):
@@ -27,7 +54,7 @@ def _try_lock(handle):
 
 def _show(info):
     url = f"http://localhost:{info['port']}"
-    print(f"AutoMusicCut  PID {info['pid']}  {url}", flush=True)
+    print(f"  AutoMusicCut  |  工作区  {url}  |  PID {info['pid']}", flush=True)
     return url
 
 
@@ -88,13 +115,13 @@ def _existing(state, args):
 
 def main(app, directory, *, task_snapshot=None):
     parser = argparse.ArgumentParser(description="AutoMusicCut Web 服务")
-    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--port", type=int, help="指定端口，默认优先使用 8765，0 表示自动分配")
     parser.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--status", action="store_true", help="查看当前实例")
     actions.add_argument("--stop", action="store_true", help="停止当前实例")
     args = parser.parse_args()
-    if not 0 <= args.port <= 65535:
+    if args.port is not None and not 0 <= args.port <= 65535:
         parser.error("端口范围为 0 到 65535")
 
     directory.mkdir(exist_ok=True)
@@ -111,6 +138,7 @@ def main(app, directory, *, task_snapshot=None):
             return 0
 
         instance = uuid.uuid4().hex
+        saved = directory / "last-port"
 
         class LocalServer(uvicorn.Server):
             blocked = None
@@ -130,8 +158,19 @@ def main(app, directory, *, task_snapshot=None):
             async def main_loop(self):
                 # Uvicorn 成功绑定后才发布地址，兼容 --port 0。
                 self.port = self.servers[0].sockets[0].getsockname()[1]
+                if args.port is None and self.port != DEFAULT_PORT:
+                    try:
+                        saved.write_text(str(self.port), encoding="ascii")
+                    except OSError:
+                        print("  [提示] 无法记录本次端口，下次启动将重新选择。")
                 info = self.publish(task_snapshot() if task_snapshot else None)
+                print("\n" + "-" * 58)
+                print("  服务已启动  |  仅本机访问")
                 url = _show(info)
+                print("-" * 58)
+                print("  请保留此窗口。关闭浏览器后，任务仍会继续。")
+                print("  关闭此窗口或按 Ctrl+C 将停止服务，未完成的任务会中断。")
+                print("  建议先完成或暂停任务，再使用停止服务脚本。\n", flush=True)
                 if not args.no_browser:
                     threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
                 await super().main_loop()
@@ -157,10 +196,15 @@ def main(app, directory, *, task_snapshot=None):
                         pass
                 return await super().on_tick(counter)
 
-        config = uvicorn.Config(app, host="127.0.0.1", port=args.port)
-        try:
-            LocalServer(config).run()
-        finally:
-            state.unlink(missing_ok=True)
-            stop.unlink(missing_ok=True)
+        with socket.socket() as sock:
+            if not _bind(sock, args.port, saved):
+                return 1
+            config = uvicorn.Config(app, host="127.0.0.1", port=sock.getsockname()[1],
+                                    log_level="warning", access_log=False)
+            try:
+                LocalServer(config).run(sockets=[sock])
+            finally:
+                state.unlink(missing_ok=True)
+                stop.unlink(missing_ok=True)
+                print("  AutoMusicCut 服务已停止。", flush=True)
     return 0

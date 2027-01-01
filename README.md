@@ -28,11 +28,11 @@ AutoMusicCut 是一款在本机浏览器中使用的歌切工具。你可以让 
 
 ### Windows x64 轻量便携版
 
-在 [Releases](https://github.com/yagumi0411/AutoMusicCut/releases) 选择带有 `AutoMusicCut-v…-Windows-x64.zip` 的应用版本。将整个文件夹解压到可写目录，双击 **启动歌切工具.bat**。启动包自带 Python 和演唱检测模型，首次启动需联网下载 CPU 依赖、SoundFile 和 FFmpeg，合计约 261 MiB。预留至少 3 GiB 空间，素材、缓存和导出另计。
+在 [Releases](https://github.com/yagumi0411/AutoMusicCut/releases) 选择带有 `AutoMusicCut-v…-Windows-x64.zip` 的应用版本。将整个文件夹解压到可写目录，双击 **启动歌切工具.bat**，使用时保持启动窗口打开。启动包自带 Python 和演唱检测模型，首次下载 CPU 依赖和 SoundFile 约 151 MiB。新版启动器优先复用已部署或系统可用的 FFmpeg 和 FFprobe，需要下载时优先选用约 34 MiB 的 7z 包，无法解压时使用约 109 MiB 的 ZIP。预留至少 3 GiB 空间，素材、缓存和导出另计。
 
-首次全文转写会提示下载 SenseVoiceSmall，歌名识别和候选转写另需人声分离模型。取消下载后仍可手动剪切。关闭网页不会退出服务，先运行 **停止服务.bat**，再使用 **检查更新.bat** 或 **环境修复.bat**。更新时保留工作目录和模型。
+首次全文转写会提示下载 SenseVoiceSmall，歌名识别和候选转写另需人声分离模型。取消下载后仍可手动剪切。关闭网页不会退出服务，关闭启动窗口则会停止服务并中断任务。先运行 **停止服务.bat**，再使用 **检查更新.bat** 或 **环境修复.bat**。更新时保留工作目录和模型。
 
-网络不便时可将对应版本的 CPU 依赖 ZIP、SoundFile 原始 wheel 和 FFmpeg ZIP放到 `packages/`，名称和校验值见 `app/version.json`。详见 [离线安装与发布说明](docs/portable-release.md)。
+网络不便时可将对应版本的 CPU 依赖 ZIP、SoundFile 原始 wheel 和 FFmpeg 压缩包放到 `packages/`，名称和校验值见 `app/version.json`。详见 [离线安装与发布说明](docs/portable-release.md)。
 
 ### 源码运行
 
@@ -84,7 +84,7 @@ python -m venv .venv
 
 **Windows** 双击 `start.bat` 即可打开工作区。**Linux / macOS** 在项目目录运行 `.venv/bin/python app.py`。
 
-默认地址为 [http://localhost:8765](http://localhost:8765)。首次使用相关功能时会联网下载模型，之后可复用本地缓存。
+默认地址为 [http://localhost:8765](http://localhost:8765)。端口被占用时会自动选择并记住空闲端口，请以启动窗口显示的地址为准。首次使用相关功能时会联网下载模型，之后可复用本地缓存。
 
 | 功能 | 所需模型 | 下载大小 |
 | :--- | :--- | ---: |
