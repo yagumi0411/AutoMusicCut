@@ -31,7 +31,8 @@
       <button id="recognition-pause" hidden>暂停</button>
       <button id="recognition-cancel" hidden title="结束本批，保留已保存的结果">取消本批</button>
       <button id="recognition-resume" class="primary" hidden>继续识别</button>
-      <label title="将筛选后的转写短词发送给网易云音乐，未匹配时使用默认来源"><input type="checkbox" id="use-netease" autocomplete="off"> 网易云文字检索</label>
+      <label title="向酷狗发送筛选后的演唱短词，两项都勾选时先查酷狗"><input type="checkbox" id="use-kugou" autocomplete="off"> 酷狗文字检索</label>
+      <label title="向网易云音乐发送筛选后的转写短词，未匹配时使用默认来源"><input type="checkbox" id="use-netease" autocomplete="off"> 网易云文字检索</label>
       <label title="下次分析时，对长段提出拆分建议，将疑似背景音乐和短段单列"><input type="checkbox" id="review-mode" checked> 连歌复核</label>
       <span id="recognition-state" role="status"></span>
       <button id="recognition-reconnect" hidden>重新连接</button>
@@ -606,7 +607,7 @@ function matchKey(c) { return [c.index, c.start, c.end].join(':'); }
 function isAnnouncement(c) { return !!c?.sources?.includes('announcement'); }
 function matchLabel(c) {
   if (isAnnouncement(c)) return '报幕提示 · 未核验';
-  const source = c.sources?.includes('netease') ? '网易云 · ' : '';
+  const source = c.sources?.includes('kugou') ? '酷狗 · ' : c.sources?.includes('netease') ? '网易云 · ' : '';
   return source + c.confidence + '置信' + (c.support ? ' · ' + c.support + ' 个转写块支持' : '');
 }
 function suggestedTitle(c) {
@@ -664,7 +665,7 @@ async function recognizeSegment(start, end, startStr, endStr, clip) {
   try {
     const r = await apiRequest('/api/recognize', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({video, start, end, use_netease:$('use-netease').checked}),
+      body: JSON.stringify({video, start, end, use_netease:$('use-netease').checked, use_kugou:$('use-kugou').checked}),
     });
     await pollTask(r.task_id, result => {
       publish(result);
@@ -921,11 +922,15 @@ async function recognizeAll(resume = false) {
   if (!c.exists || !c.candidates.length) return alert('候选清单为空，请先点击分析');
   const saved = c.batch;
   const useNetease = $('use-netease').checked;
+  const useKugou = $('use-kugou').checked;
   let clips, message;
   if (resume) {
     if (!saved || saved.task_id !== previous?.task_id) {
       await loadCandidates(video);
       return alert('上次识别进度已变动，请核对最新结果');
+    }
+    if (!!saved.use_kugou !== useKugou) {
+      return alert('继续上次识别前，请' + (saved.use_kugou ? '勾选' : '取消勾选') + '「酷狗文字检索」');
     }
     if (saved.use_netease !== useNetease) {
       return alert('继续上次识别前，请' + (saved.use_netease ? '勾选' : '取消勾选') + '「网易云文字检索」');
@@ -938,7 +943,8 @@ async function recognizeAll(resume = false) {
     if (!clips.length) return alert('当前没有可见候选，请调整筛选条件');
     message = `逐段识别当前显示的 ${clips.length} 段？` + (saved ? '新批次会替换上次保存的识别记录。' : '');
   }
-  if (!confirm(message + '识别会向' + (useNetease ? '网易云音乐及默认检索服务' : '默认检索服务') + '发送转写短词。')) return;
+  const sources = [useKugou && '酷狗', useNetease && '网易云音乐', '默认检索服务'].filter(Boolean);
+  if (!confirm(message + '识别会按需向' + sources.join('、') + '发送转写短词。')) return;
   const view = batchView = {starting:true};
   batchBusy(true);
   $('recognition-state').textContent = '正在启动批量识别…';
@@ -946,7 +952,7 @@ async function recognizeAll(resume = false) {
     const task = await apiRequest('/api/recognize-all', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({
-        video, review, use_netease:useNetease, source_id:c.source_id,
+        video, review, use_netease:useNetease, use_kugou:useKugou, source_id:c.source_id,
         indices:clips.map(clip => clip[0]), clips,
         ...(resume ? {resume_from:saved.task_id, lang:saved.lang} : {replace_batch:saved?.task_id ?? null}),
       }),

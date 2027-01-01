@@ -615,6 +615,7 @@ def api_recognize(payload: dict):
         portable.prepare_models(log)
         return recognize_segment(video, start, end, lang=lang,
                                  use_netease=payload.get("use_netease") is True,
+                                 use_kugou=payload.get("use_kugou") is True,
                                  work_dir=str(sess["temp"]), progress_cb=log)
 
     _run_task(task_id, run)
@@ -720,14 +721,15 @@ def _find_batch(scope, candidates, work):
 _batch_start_lock = threading.Lock()
 
 
-def _start_batch(scope, path, clips, lang, use_netease, payload, cands):
+def _start_batch(scope, path, clips, lang, use_netease, use_kugou, payload, cands):
+    options = (lang, use_netease, use_kugou)
     # 将断点校验和任务登记串行化，文件读写期间允许其他任务报告进度。
     with _batch_start_lock:
         with TASKS_LOCK:
             for tid, task in TASKS.items():
                 if task.get("batch_scope") != scope or task["status"] != "running":
                     continue
-                if task["clips"] == clips and task["options"] == (lang, use_netease):
+                if task["clips"] == clips and task["options"] == options:
                     return tid, task["started"], None
                 raise HTTPException(409, "该素材正在识别另一批候选，请等待完成后再更改识别范围或来源")
         resume = payload.get("resume_from")
@@ -741,18 +743,18 @@ def _start_batch(scope, path, clips, lang, use_netease, payload, cands):
             saved, notice = batch_store.read(path, cands)
             if not saved or saved["task_id"] != resume or tuple(saved["clips"]) != clips:
                 raise HTTPException(409, notice or "识别进度已变化，请重新连接")
-            if (saved["lang"], saved["use_netease"]) != (lang, use_netease):
+            if (saved["lang"], saved["use_netease"], saved["use_kugou"]) != options:
                 raise HTTPException(409, "请使用上次的识别语言和检索来源继续")
             retained = [row for row in saved["results"] if not row.get("error")]
             if len(retained) == len(clips):
                 raise HTTPException(409, "该批识别已完成，请重新连接查看结果")
         with TASKS_LOCK:
             tid = _new_task_locked(kind="批量识别", control="running", batch_scope=scope,
-                                   clips=clips, options=(lang, use_netease),
+                                   clips=clips, options=options,
                                    partial=list(retained))
             started = TASKS[tid]["started"]
         try:
-            batch_store.save(path, tid, clips, lang, use_netease, retained)
+            batch_store.save(path, tid, clips, lang, use_netease, retained, use_kugou=use_kugou)
         except (OSError, ValueError) as exc:
             with TASKS_LOCK:
                 TASKS.pop(tid, None)
@@ -792,6 +794,7 @@ def api_recognize_all(payload: dict):
         _validate_segment(c["start"], c["end"], duration)
     lang = payload.get("lang", "auto")
     use_netease = payload.get("use_netease") is True
+    use_kugou = payload.get("use_kugou") is True
     if lang not in LANGUAGES:
         raise HTTPException(400, "不支持的识别语言")
     if len(set(clips)) != len(clips):
@@ -800,7 +803,7 @@ def api_recognize_all(payload: dict):
     path = batch_store.path_for(sess["temp"], *scope)
     _confirm_models(payload)
     task_id, started, retained = _start_batch(
-        scope, path, clips, lang, use_netease, payload, all_candidates)
+        scope, path, clips, lang, use_netease, use_kugou, payload, all_candidates)
     if retained is None:
         return {"task_id": task_id, "total": len(clips), "started": started, "reused": True}
     log = _task_progress(task_id)
@@ -827,6 +830,7 @@ def api_recognize_all(payload: dict):
             try:
                 res = recognize_segment(video, start, end, lang=lang,
                                         use_netease=use_netease,
+                                        use_kugou=use_kugou,
                                         work_dir=str(sess["temp"]), progress_cb=progress)
             except _BatchCancelled:
                 raise
@@ -838,7 +842,7 @@ def api_recognize_all(payload: dict):
             results[key] = {**c, **res}
             summaries.append(batch_store.summary(results[key]))
             try:
-                batch_store.save(path, task_id, clips, lang, use_netease, summaries)
+                batch_store.save(path, task_id, clips, lang, use_netease, summaries, use_kugou=use_kugou)
             except (OSError, ValueError) as exc:
                 raise RuntimeError("保存进度失败，请检查工作目录和磁盘空间后重新连接") from exc
             with TASKS_LOCK:

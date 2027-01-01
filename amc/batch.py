@@ -34,10 +34,11 @@ def summary(row):
     return result
 
 
-def save(path, task_id, clips, lang, use_netease, rows):
+def save(path, task_id, clips, lang, use_netease, rows, *, use_kugou=False):
     # 异常可能带有本机路径或查询内容，详细错误只在当前服务中展示。
     results = [dict(row, error="上次识别失败") if row.get("error") else row for row in rows]
-    data = dict(task_id=task_id, clips=clips, lang=lang, use_netease=use_netease, results=results)
+    data = dict(task_id=task_id, clips=clips, lang=lang, use_netease=use_netease,
+                use_kugou=use_kugou, results=results)
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
         draft = Path(tmp) / "batch.json"
         draft.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False), encoding="utf8")
@@ -77,6 +78,7 @@ def read(path, candidates):
         data = json.loads(path.read_text(encoding="utf8"))
         if (not re.fullmatch(r"[a-f0-9]{12}", data["task_id"])
                 or not isinstance(data["lang"], str) or type(data["use_netease"]) is not bool
+                or type(data.get("use_kugou", False)) is not bool
                 or not isinstance(data["results"], list)):
             raise ValueError
         clips = [_clip_key(c) for c in data["clips"]]
@@ -95,6 +97,7 @@ def read(path, candidates):
             results[key] = summary({**row, "start_str": available[key]["start_str"],
                                     "end_str": available[key]["end_str"]})
         return dict(task_id=data["task_id"], lang=data["lang"], use_netease=data["use_netease"],
+                    use_kugou=data.get("use_kugou", False),
                     clips=clips, total=len(clips), results=[results[k] for k in clips if k in results]), ""
     except FileNotFoundError:
         return None, ""

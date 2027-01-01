@@ -2,7 +2,7 @@
 
 定位：**人工确认的辅助**，不自动填写歌名。
 - 本地 ASR 把唱歌段转写成歌词文本（翻唱也能识别，绕开音频指纹"只能匹配原唱"的限制）；
-- 从前中后采样和连续短块中提取曲名线索，查询 LRCLIB 与可选的 Genius；
+- 可选用酷狗或网易云文字检索，未匹配时查询 LRCLIB 与可选的 Genius；
 - 用多段歌词交叉核对候选，低证据时返回空列表。
 
 LRCLIB 搜索字段为歌名、艺人和专辑。先按曲名检索，证据不足时用采样窗口的
@@ -763,7 +763,7 @@ def title_queries(texts, limit=24):
                 latin[word] += 1
                 windows[word].add(i)
         for line in re.findall(r"[一-鿿぀-ヿ가-힣]+", text):
-            for n in range(2, 7):
+            for n in range(2, 9):
                 for j in range(len(line) - n + 1):
                     phrase = line[j:j + n]
                     if len(set(phrase)) < 2:
@@ -796,19 +796,27 @@ def title_queries(texts, limit=24):
         if not any(phrase in other for other in probes):
             probes.append(phrase)
     # 保留少量较长的重复短语，避免标题中的常见虚词被全部降权。
-    repeated = [g for g in counts if len(g) >= 5 and len(windows[g]) >= 2]
+    short = [g for g in counts if len(g) <= 6]
+    repeated = [g for g in short if len(g) >= 5 and len(windows[g]) >= 2]
     for phrase in sorted(repeated, key=lambda g: (len(windows[g]), len(g)), reverse=True):
         if len(probes) >= 4 or len(probes) >= limit:
             break
         if not any(phrase in other for other in probes):
             probes.append(phrase)
-    for phrase in sorted(counts, key=weight, reverse=True):
+    for phrase in sorted(short, key=weight, reverse=True):
         if len(probes) >= limit:
             break
         if any((phrase in other or other in phrase) and counts[phrase] == counts[other]
                for other in probes):
             continue
         probes.append(phrase)
+    # 最多替换末尾一个查询。长句需要跨块复现且有多种搭配，避免截取固定句子的中间部分。
+    if limit >= 12 and len(probes) == limit:
+        long = [g for g in counts if len(g) > 6 and len(windows[g]) >= 4
+                and len(set(g)) >= 4 and max(len(left[g]), len(right[g])) >= 4
+                and not _SKIP_QUERY.search(g)]
+        if long:
+            probes[-1] = max(long, key=lambda g: (len(windows[g]), len(left[g])+len(right[g]), len(g)))
     return [q for q in probes[:limit] if not _SKIP_QUERY.search(q)]
 
 
@@ -1051,6 +1059,9 @@ def transcribe_segment(video, start, end, lang="auto", work_dir=None, progress_c
     )
 
 
+_KUGOU_API = "https://mobileservice.kugou.com/api/v3/lyric/search"
+_kugou_lock = threading.Lock()
+_kugou_next = 0.
 _NETEASE_API = "https://music.163.com/api/search/get/web"
 _netease_lock = threading.Lock()
 _netease_next = 0.
@@ -1077,6 +1088,67 @@ def _lyric_terms(texts, limit=5):
                 if len(terms) >= limit:
                     return terms
     return terms
+
+
+def _kugou_hits(client, term):
+    """只读取检索返回的文本片段。所有单首、批量任务共享间隔和冷却时间。"""
+    global _kugou_next
+    with _kugou_lock:
+        delay = _kugou_next - time.monotonic()
+        if delay > 1:
+            raise RuntimeError("酷狗文字检索暂不可用")
+        if delay > 0:
+            time.sleep(delay)
+        _kugou_next = time.monotonic() + 1
+        try:
+            response = client.get(_KUGOU_API, params=dict(
+                keyword=term, highlight=1, pagesize=8, page=1))
+            response.raise_for_status()
+            result = response.json()
+            rows = result["data"]["info"]
+            if result.get("status") != 1 or not isinstance(rows, list):
+                raise ValueError()
+        except (httpx.HTTPError, KeyError, TypeError, ValueError):
+            _kugou_next = time.monotonic() + 300
+            raise RuntimeError("酷狗文字检索暂不可用") from None
+    for row in rows[:8]:
+        if not isinstance(row, dict):
+            continue
+        track = row.get("hash") or row.get("album_audio_id")
+        name, text = row.get("filename"), row.get("lyric")
+        if not track or not isinstance(name, str) or not isinstance(text, str):
+            continue
+        title = name.split(" - ", 1)[-1].strip()
+        excerpt = re.sub(r"<[^>]+>", "", html.unescape(text)).strip()
+        if title and excerpt:
+            yield str(track), title, str(row.get("singername") or ""), excerpt
+
+
+def _search_kugou(terms, evidence, progress_cb):
+    # 同一录音的多次查询可互补。同名不同录音绝不拼接。
+    snippets = defaultdict(dict)
+    candidates = []
+    with httpx.Client(headers={"User-Agent": USER_AGENT}, timeout=10) as client:
+        for index, term in enumerate(terms):
+            if progress_cb:
+                progress_cb(f"酷狗文字检索 {index+1}/{len(terms)}，正在核对歌词…")
+            try:
+                for track, title, artist, excerpt in _kugou_hits(client, term):
+                    snippets[track, title, artist].setdefault(excerpt, index)
+            except RuntimeError:
+                if not candidates:
+                    raise
+                if progress_cb:
+                    progress_cb("酷狗文字检索暂不可用，保留已有结果")
+                break
+            # 用非歌词字符隔开片段，防止首尾拼接虚增连续匹配。
+            hits = [dict(title=title, artist=artist, source="kugou",
+                         query_index=min(parts.values()), plainLyrics="000000".join(parts))
+                    for (_, title, artist), parts in snippets.items()]
+            candidates = [c for c in _verify_tracks(hits, evidence) if c["sim"] >= .13]
+            if candidates and candidates[0]["sim"] >= .22 and candidates[0]["score"] >= .68:
+                break
+    return _song_versions(candidates)
 
 
 def _netease_hits(client, query, index):
@@ -1119,7 +1191,7 @@ def _netease_hits(client, query, index):
 
 
 def _song_versions(candidates):
-    """仅移除明确的版本后缀，搜索返回的完整曲名仍可查看。"""
+    """同等歌词证据下优先展示已有的无版本标注曲名，保留原始曲名。"""
     seen, selected = set(), []
     for item in candidates:
         raw = item["title"]
@@ -1129,6 +1201,45 @@ def _song_versions(candidates):
         if key not in seen:
             seen.add(key)
             selected.append(dict(item, title=title, original_title=raw))
+    if len(selected) < 2:
+        return selected
+
+    # 翻唱、现场、主题曲等可能占满前几名。只在已核验候选中选择，
+    # 不能把括注前的字串直接当新歌名，也不凭版本数量覆盖明显更强的证据。
+    first = selected[0]
+    close = [v for v in selected if first["score"] - v["score"] <= .02
+             and v["sim"] >= first["sim"] * .85]
+    kugou = "kugou" in first.get("sources", [])
+    keys = {_candidate_key(v["title"], "")[0]: v for v in close}
+    variants = Counter()
+    top_base = None
+    for item in close:
+        parts = re.split(r"[(（【\[]|--+|——+|\s+-\s+", item["title"], maxsplit=1)
+        if len(parts) == 1:
+            continue
+        key = _candidate_key(parts[0], "")[0]
+        # 不同版本返回的酷狗片段长度有差异，仅对首选自身的原名放宽分差。
+        if kugou and item is first and key and key not in keys:
+            for other in selected[1:]:
+                if (_candidate_key(other["title"], "")[0] == key
+                        and first["score"] - other["score"] <= .06
+                        and other["sim"] >= first["sim"] * .7):
+                    keys[key] = other
+                    break
+        if key in keys and keys[key] is not item:
+            variants[key] += 1
+            if item is first:
+                top_base = key
+        if kugou:
+            alias = _candidate_key(parts[1], "")[0]
+            if alias != key and alias in keys and keys[alias] is not item:
+                variants[alias] += 1
+    if variants:
+        best, count = variants.most_common(1)[0]
+        if top_base or (count >= 2 and list(variants.values()).count(count) == 1):
+            preferred = keys[top_base or best]
+            selected.remove(preferred)
+            selected.insert(0, preferred)
     return selected
 
 
@@ -1153,7 +1264,7 @@ def _search_netease(terms, evidence, progress_cb):
 
 
 def recognize_segment(video, start, end, lang="auto", work_dir=None, progress_cb=None,
-                      use_netease=False):
+                      use_netease=False, use_kugou=False):
     """识别单个 [start, end) 秒段的歌名。
 
     整段人声只分离一次，结合采样窗口和连续短块统一检索。返回
@@ -1173,10 +1284,10 @@ def recognize_segment(video, start, end, lang="auto", work_dir=None, progress_cb
     texts, short = _with_vocals(video, start, end, work_dir, progress_cb, read_windows)
     return identify_texts(texts, short, progress_cb,
                           lambda: _spoken_context(video, work_dir, start, end, lang),
-                          use_netease=use_netease)
+                          use_netease=use_netease, use_kugou=use_kugou)
 
 
-def identify_texts(texts, short, progress_cb=None, context=None, use_netease=False):
+def identify_texts(texts, short, progress_cb=None, context=None, use_netease=False, use_kugou=False):
     """根据本地转写查找歌名。仅接收文本，避免把素材文件名用作检索线索。"""
     evidence = short + texts
     terms = title_queries(evidence)
@@ -1188,18 +1299,28 @@ def identify_texts(texts, short, progress_cb=None, context=None, use_netease=Fal
 
     transcript = " / ".join(texts or short)
     notice = ""
-    if use_netease:
-        probes = _lyric_terms(texts)
+    probes = _lyric_terms(texts) if use_kugou or use_netease else []
+    for enabled, name, search in ((use_kugou, "酷狗", _search_kugou),
+                                  (use_netease, "网易云", _search_netease)):
+        if not enabled or not probes:
+            continue
+        selected = probes
+        if name == "酷狗":
+            selected = [t for t in probes if re.fullmatch(r"[一-鿿ぁ-ヿ가-힣]{5,8}|[a-zA-Z ]{5,24}", t)
+                        and not re.search("加群|联系|号码|私信|用户名|昵称|下播|我叫", t)]
+            if not selected:
+                continue
         try:
-            matches = _search_netease(probes, evidence, progress_cb) if probes else []
+            matches = search(selected, evidence, progress_cb)
         except RuntimeError:
-            matches = []
-            notice = "网易云暂不可用，已切换默认来源"
+            following = "网易云" if name == "酷狗" and use_netease else "默认来源"
+            notice = f"{name}暂不可用，已切换{following}"
             if progress_cb:
                 progress_cb(notice)
+            continue
         if matches:
-            return {"transcript": transcript, "query": " | ".join(probes),
-                    "reason": "", "candidates": matches}
+            return {"transcript": transcript, "query": " | ".join(selected),
+                    "reason": "", "notice": notice, "candidates": matches}
     if not terms and not queries:
         return {"transcript": transcript, "query": "", "candidates": [],
                 "reason": "没有可用的查询词" if transcript else "未识别到歌词"}
