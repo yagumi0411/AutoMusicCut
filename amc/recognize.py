@@ -1067,14 +1067,14 @@ _netease_lock = threading.Lock()
 _netease_next = 0.
 
 
+def _lyric_window(text):
+    return not (_SKIP_QUERY.search(text) or re.search(
+        "老师|哥哥|姐姐|同学|宝宝|老板|粉丝|唱一首|礼物|这个歌|这首歌|下一个|名字|朋友们|大家好|点歌|地址|手机号|身份证", text))
+
+
 def _lyric_terms(texts, limit=5):
     """轮流选各采样窗口中的短句，整块过滤明显的聊天和联系方式。"""
-    groups = []
-    for text in texts:
-        if _SKIP_QUERY.search(text) or re.search(
-                "老师|哥哥|姐姐|同学|宝宝|老板|粉丝|唱一首|礼物|这个歌|这首歌|下一个|名字|朋友们|大家好|点歌|地址|手机号|身份证", text):
-            continue
-        groups.append(build_queries(text))
+    groups = [build_queries(text) for text in texts if _lyric_window(text)]
     terms = []
     for i in range(N_QUERIES):
         for group in groups:
@@ -1088,6 +1088,39 @@ def _lyric_terms(texts, limit=5):
                 if len(terms) >= limit:
                     return terms
     return terms
+
+
+def _kugou_terms(probes, short):
+    """首词缺少短块印证时，优先查多个短块共有的词。保留原词和查询上限。"""
+    terms = [t for t in probes if re.fullmatch(r"[一-鿿ぁ-ヿ가-힣]{5,8}|[a-zA-Z ]{5,24}", t)
+             and not re.search("加群|联系|号码|私信|用户名|昵称|下播|我叫", t)]
+    if len(terms) < 2 or not short:
+        return terms
+    blocks = [text.casefold() for text in short]
+    if any(terms[0].casefold() in b for b in blocks):
+        return terms
+    return sorted(terms, key=lambda t: sum(t.casefold() in b for b in blocks), reverse=True)
+
+
+def _kugou_backfill(texts, short, used):
+    """首轮无结果时，仅用剩余额度补查采样和多个短块都出现的词。"""
+    if not used or len(used) >= 5 or len(short) < 2:
+        return []
+    windows = [s.casefold() for s in texts if _lyric_window(s)]
+    blocks = [s.casefold() for s in short if _lyric_window(s)]
+    seen = {t.casefold() for t in used}
+    ranked = []
+    for term in _kugou_terms(_lyric_terms(short, limit=30), []):
+        word = term.casefold()
+        if word in seen:
+            continue
+        seen.add(word)
+        repeats = sum(word in s for s in blocks)
+        support = sum(word in s for s in windows)
+        if repeats >= 2 and support:
+            ranked.append((term, repeats, support))
+    ranked.sort(key=lambda v: (-v[1], -v[2], -len(v[0])))
+    return [term for term, _, _ in ranked[:5 - len(used)]]
 
 
 def _kugou_hits(client, term):
@@ -1197,6 +1230,9 @@ def _song_versions(candidates):
         raw = item["title"]
         title = re.sub(r"\s*[(（](?:live(?:版)?|dj[^()（）]*|现场版|翻唱版|伴奏版)[)）]$",
                        "", raw, flags=re.I).strip() or raw
+        if "kugou" in item.get("sources", []):
+            title = re.sub(r"\s*[(（](?:demo version|[日英中韩]文版)[)）]$",
+                           "", title, flags=re.I).strip() or title
         key = _candidate_key(title, "")[0]
         if key not in seen:
             seen.add(key)
@@ -1204,13 +1240,19 @@ def _song_versions(candidates):
     if len(selected) < 2:
         return selected
 
-    # 翻唱、现场、主题曲等可能占满前几名。只在已核验候选中选择，
-    # 不能把括注前的字串直接当新歌名，也不凭版本数量覆盖明显更强的证据。
+    # 翻唱、现场、主题曲等可能占满前几名。仅比较通过核验且证据相近的版本。
     first = selected[0]
     close = [v for v in selected if first["score"] - v["score"] <= .02
              and v["sim"] >= first["sim"] * .85]
     kugou = "kugou" in first.get("sources", [])
     keys = {_candidate_key(v["title"], "")[0]: v for v in close}
+    if kugou:
+        # 多个不同括注都指向同一原名，且有明确翻唱署名时才折叠。保留原始曲名。
+        labels = [re.fullmatch(r"([^()（）]+?)\s*[(（]([^()（）]+)[)）]", v["title"]) for v in close]
+        if (len(labels) >= 3 and len(labels) == len(selected) and all(labels)
+                and len({m[1] for m in labels}) == 1
+                and any(re.search(r"\bcover\.?$", m[2], re.I) for m in labels)):
+            return [dict(first, title=labels[0][1])]
     variants = Counter()
     top_base = None
     for item in close:
@@ -1231,12 +1273,34 @@ def _song_versions(candidates):
             if item is first:
                 top_base = key
         if kugou:
+            # 同曲的简繁体写法可能不同。只在两条证据完全打平、主体字形相近时
+            # 优先不带括注的现成曲名，避免根据接口返回次序选中带署名的版本。
+            if item is first and not top_base and len(close) == 2 and len(key) >= 4:
+                other = close[1]
+                bare = _candidate_key(other["title"], "")[0]
+                if (len(bare) == len(key) and re.fullmatch(r"[一-鿿]+", key + bare)
+                        and not re.search(r"[(（【\[]", other["title"])
+                        and sum(a == b for a, b in zip(key, bare)) * 2 >= len(key)
+                        and all(item[f] == other[f] for f in ("score", "sim", "support"))):
+                    top_base = bare
+                    variants[bare] += 1
             alias = _candidate_key(parts[1], "")[0]
             if alias != key and alias in keys and keys[alias] is not item:
                 variants[alias] += 1
+                # A（B）有时把译名放在括号外。只在两个独立曲名都已通过
+                # 核验，且括号内曲名的三项证据都更强时，才改变原名优先级。
+                if (item is first and top_base == key
+                        and re.fullmatch(r"[^()（）]+[(（][^()（）]+[)）]", item["title"])
+                        and all(keys[alias][field] > keys[key][field]
+                                for field in ("score", "sim", "support"))):
+                    top_base = alias
     if variants:
         best, count = variants.most_common(1)[0]
-        if top_base or (count >= 2 and list(variants.values()).count(count) == 1):
+        # 首选与独立原名几乎持平时，一个同样通过核验的版本也能佐证原名。
+        tied = (kugou and keys[best]["support"] >= first["support"]
+                and first["score"] - keys[best]["score"] <= .01
+                and keys[best]["sim"] >= first["sim"] * .95)
+        if top_base or ((count >= 2 or tied) and list(variants.values()).count(count) == 1):
             preferred = keys[top_base or best]
             selected.remove(preferred)
             selected.insert(0, preferred)
@@ -1306,12 +1370,18 @@ def identify_texts(texts, short, progress_cb=None, context=None, use_netease=Fal
             continue
         selected = probes
         if name == "酷狗":
-            selected = [t for t in probes if re.fullmatch(r"[一-鿿ぁ-ヿ가-힣]{5,8}|[a-zA-Z ]{5,24}", t)
-                        and not re.search("加群|联系|号码|私信|用户名|昵称|下播|我叫", t)]
+            selected = _kugou_terms(probes, short)
             if not selected:
                 continue
         try:
             matches = search(selected, evidence, progress_cb)
+            if name == "酷狗" and not matches:
+                extra = _kugou_backfill(texts, short, selected)
+                if extra:
+                    if progress_cb:
+                        progress_cb("酷狗首轮未匹配，正在补查重复短句…")
+                    matches = search(extra, evidence, progress_cb)
+                    selected = selected + extra
         except RuntimeError:
             following = "网易云" if name == "酷狗" and use_netease else "默认来源"
             notice = f"{name}暂不可用，已切换{following}"
