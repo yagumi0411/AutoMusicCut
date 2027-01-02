@@ -56,11 +56,13 @@ if (typeof module !== 'undefined' && module.exports) {
 }
 
 const el = id => document.getElementById(id);
+const keys = window.editorKeys;
 const player = el('player'), overview = el('overview'), detail = el('wave-overlay');
 const client = crypto.randomUUID?.() || String(Math.random());
 let source = '', generation = 0, ready = false, total = 0, left = 0, span = 0;
+let heightStep = 0; // 仅控制主波形显示，每三档高度翻倍。
 let selected = null, cancel = null, frame = 0, timer = 0, pending = null;
-let selecting = false, dropCell = null;
+let selecting = false, dropCell = null, addingCandidate = false;
 const candidates = new Map(), past = [], future = [];
 const layers = [overview, el('wave-data')];
 const zoneColors = ['', '#579dff', '#36d399', '#a78bfa'];
@@ -78,11 +80,34 @@ function status(text, retry = false) {
   el('wave-status').title = text;
   el('wave-retry').hidden = !retry;
 }
+function shortcutHint() {
+  if (!ready || !el('wave-retry').hidden) return;
+  const hint = selected?.original ? [
+    keys.label('prev') && keys.label('prev') + ' 上一段',
+    keys.label('next') && keys.label('next') + ' 下一段',
+    keys.label('add') && keys.label('add') + ' 加入清单并前进',
+  ] : ['Ctrl + 滚轮调整波形高度', 'Shift 拖动划选',
+       keys.label('play') && keys.label('play') + ' 播放', '拖橙色指针到清单时间框'];
+  status(hint.filter(Boolean).join(' · ') || '拖动选区边缘调整起止时间');
+}
+function updateShortcuts() {
+  keys.describe(el('mark-a'), '用播放位置设置起点', 'start');
+  keys.describe(el('mark-b'), '用播放位置设置终点', 'end');
+  keys.describe(el('wave-play'), '播放或暂停', 'play');
+  keys.describe(el('toggle-play'), '播放或暂停', 'play');
+  keys.describe(el('btn-save-songs'), '保存清单', 'save');
+  keys.describe(el('wave-undo'), '撤销', 'undo');
+  keys.describe(el('wave-redo'), '重做', 'redo', 'redoAlt');
+  keys.describe(el('wave-clock'), '定位播放指针 · 微调 0.1 秒或移动 5 秒', 'back', 'forward', 'back5', 'forward5');
+  sync();
+  shortcutHint();
+}
 function open(video, volumeData) {
   cancel?.();
   selecting = false;
   el('wave-select').setAttribute('aria-pressed','false');
   source = video;
+  heightStep = 0;
   selected = null;
   total = left = span = 0;
   past.length = future.length = 0;
@@ -120,7 +145,7 @@ async function prepare() {
         total = Math.max(1, Math.ceil(result.result.duration * 10));
         span = Math.min(3000, total);
         left = 0;
-        status('Shift 拖动划选 · 空格播放 · 拖橙色指针到清单时间框');
+        shortcutHint();
         volume.sync();
         focus();
         resume();
@@ -208,7 +233,14 @@ function paint(canvas) {
   }
   if (data) {
     ctx.fillStyle = color('wave');
-    const dx = data.step * 10 * w / size, scale = (h-top) / 65536;
+    const dx = data.step * 10 * w / size;
+    const scale = (h-top) / 65536 * (all ? 1 : 2 ** (heightStep / 3));
+    if (!all && heightStep > 0) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, top, w, h-top);
+      ctx.clip();
+    }
     const first = (data.start * 10 - offset) * w / size;
     const ranges = volume.ranges;
     let j = 0;
@@ -221,6 +253,7 @@ function paint(canvas) {
       const low = clamp(data.peaks[i]*gain,-32768,32767), high = clamp(data.peaks[i+1]*gain,-32768,32767);
       ctx.fillRect(Math.floor(x), mid-high*scale, Math.ceil(dx), Math.max(1,(high-low)*scale));
     }
+    if (!all && heightStep > 0) ctx.restore();
     if (showZones && data.zones) {
       const height = all ? 3 : 4;
       for (const [start, end, kind] of visibleZones(data, size, w)) {
@@ -330,8 +363,8 @@ function sync() {
   }
   el('edit-length').textContent = ok ? '时长 ' + formatTicks(selected.b-selected.a) : '';
   el('wave-add').disabled = el('wave-append').disabled = !ok;
-  el('mark-a').textContent = selected?.draft ? '起 ' + formatTicks(selected.a) : '起点 I';
-  el('mark-b').textContent = selected?.draft && ok ? '止 ' + formatTicks(selected.b) : '终点 O';
+  el('mark-a').textContent = selected?.draft ? '起 ' + formatTicks(selected.a) : ('起点 ' + keys.label('start')).trim();
+  el('mark-b').textContent = selected?.draft && ok ? '止 ' + formatTicks(selected.b) : ('终点 ' + keys.label('end')).trim();
   el('time-panel').querySelectorAll('[data-adjust]').forEach(b => b.disabled = !ok);
   el('wave-undo').disabled = !past.length;
   el('wave-redo').disabled = !future.length;
@@ -344,6 +377,36 @@ function select(row, locate = true) {
   row?.classList.add('selected');
   sync();
   if (locate) focus();
+  shortcutHint();
+}
+function moveCandidate(step) {
+  const list = [...el('tbl-cand').querySelectorAll('tbody tr.cand')];
+  if (!list.length) return status('当前没有可用候选');
+  const index = list.indexOf(selected?.row);
+  const row = list[index < 0 ? (step > 0 ? 0 : list.length - 1) : index + step];
+  if (!row) return status(step > 0 ? '已到最后一段' : '已到第一段');
+  select(row);
+  row.scrollIntoView({block:'nearest', inline:'nearest'});
+  row.focus({preventScroll:true});
+  if (el('chk-player').checked && Number.isFinite(player.duration)) seek(selected.a);
+}
+async function addAndAdvance() {
+  const item = selected;
+  if (addingCandidate || !item?.original || !item.row || !songsLoaded) return;
+  const {row, a, b} = item, focusBeforeSave = document.activeElement;
+  // 保存失败时新增行仍留在表中，重试不能再追加一条。
+  const exists = [...rows().rows].some(r => r.segment?.a === a && r.segment.b === b);
+  addingCandidate = true;
+  try {
+    const saved = exists ? await saveSongs() : await addCandidate(item.data);
+    if (!saved || selected !== item || item.row !== row || item.a !== a || item.b !== b) return;
+    if (songsDirty || cancel || document.activeElement !== focusBeforeSave ||
+        document.querySelector('dialog[open], .modal[style*="flex"]')) return;
+    moveCandidate(1);
+    if (selected === item) status('已保存，当前是最后一段');
+  } finally {
+    addingCandidate = false;
+  }
 }
 function update(item, pair) {
   Object.assign(item, pair);
@@ -488,11 +551,21 @@ function draft(a, b = null) {
 function mark(k) {
   if (!source || cancel || !Number.isFinite(player.duration)) return;
   const tick = Math.round(player.currentTime * 10);
+  if (selected?.original) {
+    if (!selected.row) return status('当前候选已被过滤，请重新选择');
+    adjust(k, tick);
+    return;
+  }
+  if (selected?.row) {
+    const input = k === 'a' ? selected.start : selected.end;
+    fillTime(input.parentElement, tick);
+    return;
+  }
   if (k === 'a') {
     draft(tick);
-    status('已设起点，移动指针后按 O 设置终点');
+    status('已设起点，移动指针后' + (keys.label('end') ? '按 ' + keys.label('end') : '点击终点') + ' 设置终点');
   } else if (!selected?.draft || tick <= selected.a) {
-    status('请先按 I 设置更早的起点');
+    status('请先' + (keys.label('start') ? '按 ' + keys.label('start') : '点击起点') + ' 设置更早的起点');
   } else {
     draft(selected.a, tick);
     status('选区长 ' + formatTicks(tick-selected.a) + ' · 点击 ＋ 清单 或拖入清单');
@@ -657,7 +730,7 @@ function begin(e) {
 }
 
 function init() {
-  sync();
+  keys.init(updateShortcuts);
   el('wave-retry').onclick = prepare;
   el('wave-out').onclick = () => zoom(1.45);
   el('wave-in').onclick = () => zoom(.68);
@@ -702,22 +775,33 @@ function init() {
       e.preventDefault();
       return;
     }
-    if (e.defaultPrevented || e.isComposing || e.altKey ||
-        e.target.closest('input,textarea,select,[contenteditable],[role=separator]') ||
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || !el('menu').hidden ||
         document.querySelector('.modal[style*="flex"]')) return;
-    const key = e.key.toLowerCase();
-    if (!(e.ctrlKey || e.metaKey)) {
-      if (!source || cancel || ![' ','i','o','arrowleft','arrowright'].includes(key)) return;
-      if (key === ' ' && e.target.closest('video,[role=button]')) return;
+    const action = keys.action(e);
+    if (!action) return;
+    const editing = e.target.closest('input,textarea,select,[contenteditable],[role=separator]');
+    // 保留在歌名框内按 Ctrl+S 保存的习惯，自定义组合不抢占粘贴等输入操作。
+    if (editing && !(action === 'save' && (e.ctrlKey || e.metaKey) &&
+        !e.altKey && !e.shiftKey && e.key.toLowerCase() === 's')) return;
+    if (e.key === 'Enter' && e.target.closest('button,a,[role=button]')) return;
+    if (action === 'save') {
       e.preventDefault();
-      if (key === ' ') { if (!e.repeat) el('toggle-play').click(); }
-      else if (key === 'i' || key === 'o') mark(key === 'i' ? 'a' : 'b');
-      else nudge((key === 'arrowleft' ? -1 : 1) * (e.shiftKey ? 5 : .1));
+      if (!e.repeat) el('btn-save-songs').click();
       return;
     }
-    if (key === 'z' || key === 'y') {
-      e.preventDefault();
-      history(key === 'z' && !e.shiftKey);
+    if (!source || cancel || (e.key === ' ' && e.target.closest('video,[role=button]'))) return;
+    if (['prev','next','add'].includes(action) && e.target.closest('video,#full-list,[role=button]')) return;
+    if (action === 'add' && (!selected?.original || !selected.row)) return;
+    e.preventDefault();
+    if (e.repeat && ['play','start','end','add'].includes(action)) return;
+    switch (action) {
+      case 'play': el('toggle-play').click(); break;
+      case 'start': mark('a'); break;
+      case 'end': mark('b'); break;
+      case 'prev': case 'next': moveCandidate(action === 'next' ? 1 : -1); break;
+      case 'add': addAndAdvance().catch(reportError); break;
+      case 'undo': case 'redo': case 'redoAlt': history(action === 'undo'); break;
+      default: nudge({back:-.1, forward:.1, back5:-5, forward5:5}[action]);
     }
   });
   window.addEventListener('blur', () => cancel?.());
@@ -730,6 +814,13 @@ function init() {
   };
   detail.onwheel = e => {
     e.preventDefault();
+    if (!e.deltaY || !ready || cancel) return;
+    if (e.ctrlKey) {
+      heightStep = clamp(heightStep - Math.sign(e.deltaY), -6, 12);
+      paint(el('wave-data'));
+      status('波形高度 ' + Number((2 ** (heightStep / 3)).toFixed(2)) + '× · Ctrl + 滚轮调整，不改变音量');
+      return;
+    }
     zoom(e.deltaY < 0 ? .77 : 1/.77, e.offsetX/detail.clientWidth);
   };
   overview.onpointerdown = e => {

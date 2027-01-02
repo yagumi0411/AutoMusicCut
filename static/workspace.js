@@ -348,6 +348,7 @@ $('open-log').onclick = () => {
   if (locked && !locate('log')) return toast('请先解锁布局以打开任务日志');
   show('log');
   $('open-log').classList.remove('accent');
+  $('log').scrollTop = 0;
   $('log-body').scrollTop = $('log-body').scrollHeight;
 };
 $('panels').onclick = () => {

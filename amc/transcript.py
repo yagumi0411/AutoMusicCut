@@ -99,4 +99,6 @@ class Transcript:
                 with _cache_lock, self.lines.open("a", encoding="utf8") as out:
                     out.write(json.dumps(row, ensure_ascii=False) + "\n")
                 cursor += size
+                if hasattr(log, "advance"):
+                    log.advance(cursor, total)
                 log(f"原声转写 {cursor / total:.0%}")

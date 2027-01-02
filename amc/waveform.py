@@ -83,6 +83,8 @@ def prepare(work, video, log, wanted=lambda: True):
                     files[i].write(np.column_stack((low[:size], high[:size])).astype("<i2").tobytes())
                 value = (offset + count) * 100 // frames
                 if value != percent:
+                    if hasattr(log, "advance"):
+                        log.advance(offset + count, frames)
                     log(f"生成波形 {value}%")
                     percent = value
         if folder != _folder(work, video) or audio.stem != folder.name:

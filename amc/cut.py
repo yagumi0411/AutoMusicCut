@@ -210,6 +210,9 @@ def cut(video, songlist_path, out_dir="output", pad=0.0, min_duration=0.0,
     plan = export_plan(video, songs, out_dir, duration, spec, pad, min_duration, selected_indices)
     Path(out_dir).mkdir(parents=True, exist_ok=True)
     total = len(plan)
+    advance = getattr(progress_cb, "advance", None)
+    if advance:
+        advance(0, total)
     log(f"视频时长 {format_time(duration)}，共 {total} 段，边界外扩 {pad}s")
     report = []
     for i, row in enumerate(plan, 1):
@@ -220,10 +223,14 @@ def cut(video, songlist_path, out_dir="output", pad=0.0, min_duration=0.0,
             reason = "文件已存在"
         if reason:
             log(f"[{i}/{total}] 跳过 {path.name}（{reason}）")
+            if advance:
+                advance(i, total)
             report.append(dict(row, skipped=True, reason=reason, actual=None))
             continue
         def progress(percent):
             overall = ((i-1)*100 + percent) // total
+            if advance:
+                advance((i-1)*100 + percent, total*100)
             log(f"[{i}/{total}] {path.name} · 当前 {percent}% · 整体 {overall}%")
         try:
             log(f"[{i}/{total}] {path.name} {format_time(s)} ~ {format_time(e)}")
@@ -235,6 +242,8 @@ def cut(video, songlist_path, out_dir="output", pad=0.0, min_duration=0.0,
         except (RuntimeError, OSError, ValueError) as exc:
             report.append(dict(row, actual=None, skipped=False, error=str(exc)))
             log(f"[{i}/{total}] {path.name} 导出失败：{exc}")
+        if advance:
+            advance(i, total)
     done = sum(r["actual"] is not None for r in report)
     log(f"成功导出 {done}/{total} 段，输出目录 {out_dir}")
     return report

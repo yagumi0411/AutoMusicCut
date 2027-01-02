@@ -103,7 +103,7 @@ def _new_task_locked(**metadata):
         raise HTTPException(503, "服务正在停止，请重新启动后再试")
     _gc_tasks_locked()
     task_id = uuid.uuid4().hex[:12]
-    TASKS[task_id] = {"status": "running", "messages": [], "result": None,
+    TASKS[task_id] = {"status": "running", "messages": [], "message_times": [], "result": None,
                       "error": None, "started": time.time(), **metadata}
     return task_id
 
@@ -149,7 +149,7 @@ def _run_task(task_id, fn):
 
 
 def _task_progress(task_id):
-    """返回一个把日志写入任务的回调。"""
+    """保留原有文本回调。能度量的步骤另报完成量，不从日志推算进度。"""
     def cb(msg):
         with TASKS_LOCK:
             t = TASKS.get(task_id)
@@ -157,8 +157,19 @@ def _task_progress(task_id):
                 return
             msgs = t["messages"]
             msgs.append(msg)
+            t["message_times"].append(time.time())
             if len(msgs) > _MAX_MESSAGES:
-                del msgs[:len(msgs) - _MAX_MESSAGES]
+                del msgs[:-_MAX_MESSAGES]
+                del t["message_times"][:-_MAX_MESSAGES]
+
+    def advance(current, total):
+        if total > 0:
+            with TASKS_LOCK:
+                task = TASKS.get(task_id)
+                if task is not None:
+                    task["progress"] = {"current": min(current, total), "total": total}
+
+    cb.advance = advance
     return cb
 
 
@@ -356,9 +367,13 @@ def get_task(task_id: str, summary: bool = False):
         t = TASKS.get(task_id)
         if t is None:
             raise HTTPException(404, "任务不存在")
-        data = {k: t[k] for k in ("status", "messages", "result", "error")}
+        data = {k: t[k] for k in ("status", "result", "error", "kind", "started", "finished", "progress")
+                if k in t}
+        data["messages"] = list(t["messages"])
+        data["message_times"] = list(t.get("message_times", ()))
         if "batch_scope" in t:
             data["control"] = t["control"] if t["status"] == "running" else t["status"]
+            data["progress"] = {"current": len(t["partial"]), "total": len(t["clips"])}
         if "partial" in t:
             data["partial"] = list(t["partial"])
             if summary and "batch_scope" in t and t["status"] in ("done", "cancelled"):

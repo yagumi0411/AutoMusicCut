@@ -236,7 +236,6 @@ ui('submit').onclick = async () => {
     else reportError(err);
   } finally {
     busy = false;
-    ui('progress').hidden = true;
     dialog.querySelector('.export-body').inert = false;
     ui('close').disabled = false;
     ui('submit').disabled = false;
@@ -247,8 +246,6 @@ function started(config) {
   prefs.last = config;
   savePrefs();
   dialog.close();
-  ui('progress').removeAttribute('value');
-  ui('progress').hidden = false;
 }
 function report(result) {
   $('report-summary').textContent = summary(result.items);
@@ -269,7 +266,7 @@ ui('last').onclick = () => ui('report').showModal();
 $('report-close').onclick = () => ui('report').close();
 dialog.oncancel = e => { if (ui('close').disabled) e.preventDefault(); };
 window.exportUI = {open, started, report, reset: () => {
-  ui('last').hidden = ui('progress').hidden = true;
+  ui('last').hidden = true;
   dialog.close();
   ui('report').close();
 }};

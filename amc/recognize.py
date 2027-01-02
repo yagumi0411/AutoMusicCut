@@ -655,8 +655,56 @@ def _with_vocals(video, start, end, work_dir, progress_cb, callback):
         return callback(vocals_path)
 
 
+def _retry_sparse_block(text, audio, sr, wav, lang, video, start, end, work_dir, progress_cb):
+    """仅为候选转文字补听疑似漏词的中文块。保留首轮缓存供歌名检索复用。"""
+    seconds = len(audio) / sr
+    if lang not in ("auto", "zh") or not 8 <= seconds <= 10:
+        return text
+    original = _candidate_key(text, "")[0]
+    if (len(original) < 4 or len(original) > 2.5 * seconds
+            or len(re.findall(r"[一-鿿]", original)) < .8 * len(original)):
+        return text
+    sparse = len(original) < seconds
+    if not sparse and not re.search(r"([一-鿿]{1,4})\1", original):
+        return text
+
+    import numpy as np
+    import soundfile as sf
+
+    # 排除大段静音。按 50 毫秒统计，避免少量响声触发整块重试。
+    step = sr // 20
+    frames = audio[:len(audio) // step * step].reshape(-1, step)
+    if np.mean(np.mean(frames ** 2, axis=1) > .003 ** 2) < .4:
+        return text
+    cache_tag = f"{lang}|sparse-v1"
+    cached = _load_cached_transcript(video, start, end, cache_tag, work_dir)
+    if cached is not None:
+        return cached
+    if progress_cb:
+        progress_cb(f"复核疑似漏词 {start:.1f} ~ {end:.1f} 秒...")
+    mid = len(audio) // 2
+    parts = []
+    try:
+        for half in (audio[:mid], audio[mid:]):
+            sf.write(wav, half, sr, subtype="FLOAT")
+            parts.append(transcribe(wav, lang=lang))
+    except (OSError, RuntimeError, ValueError):
+        if progress_cb:
+            progress_cb("补转写未完成，保留首轮文字")
+        return text
+    retry = "".join(parts)
+    candidate = _candidate_key(retry, "")[0]
+    if len(original) + 2 <= len(candidate) <= 7 * seconds:
+        matches = difflib.SequenceMatcher(None, original, candidate, autojunk=False)
+        if sum(m.size for m in matches.get_matching_blocks()) >= (.6 if sparse else .7) * len(original):
+            text = retry
+    _save_cached_transcript(video, start, end, cache_tag, work_dir, text)
+    return text
+
+
 def _transcribe_vocals(video, vocals_path, segment_start, windows, lang="auto",
-                       work_dir=None, progress_cb=None, short_chunks=False, segments=None):
+                       work_dir=None, progress_cb=None, short_chunks=False, segments=None,
+                       retry_sparse=False):
     """从整段人声读取指定窗口并转写，结果按绝对时间段缓存。"""
     import soundfile as sf
 
@@ -714,11 +762,18 @@ def _transcribe_vocals(video, vocals_path, segment_start, windows, lang="auto",
                         _save_cached_transcript(
                             video, chunk_start, chunk_end, lang, work_dir, text
                         )
+                    if retry_sparse:
+                        text = _retry_sparse_block(
+                            text, audio[:count], samplerate, chunk_wav, lang, video,
+                            chunk_start, chunk_end, work_dir, progress_cb,
+                        )
                     if segments is not None:
                         segments.append(dict(start=chunk_start, end=chunk_end, text=text))
                     if text:
                         texts.append(text)
                     cursor += count
+                    if retry_sparse and hasattr(progress_cb, "advance"):
+                        progress_cb.advance(cursor, end_frame - start_frame)
     return texts
 
 
@@ -1055,6 +1110,7 @@ def transcribe_segment(video, start, end, lang="auto", work_dir=None, progress_c
         lambda vocals_path: _transcribe_vocals(
             video, vocals_path, start, [(start, end)], lang=lang,
             work_dir=work_dir, progress_cb=progress_cb, short_chunks=True, segments=segments,
+            retry_sparse=True,
         ),
     )
 
